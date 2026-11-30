@@ -60,6 +60,16 @@ const INITIAL_ILLIQUID: Account[] = [
   { id: 'ill-7', name: '2025 Honda Pilot Loan', amount: 0, asOf: 'Not set', history: [], type: 'loan', isDebt: true },
   { id: 'ill-8', name: '2016 Hyundai Sonata Loan', amount: 0, asOf: 'Not set', history: [], type: 'loan', isDebt: true },
 ];
+
+function normalizeIlliquidAccounts(list: Account[]): Account[] {
+  if (!Array.isArray(list)) return INITIAL_ILLIQUID;
+  return list.map(acc =>
+    acc.id === 'ill-2' || acc.name === 'Craig Fidelity Retirement'
+      ? { ...acc, name: 'Craig Schwab Retirement' }
+      : acc
+  );
+}
+
 const INITIAL_BILLS: Bill[] = [
   { id: 'b1', name: 'Capital One Savor', frequency: '15th', amountDue: 0, isPaid: false, dueDay: 15 },
   { id: 'b2', name: 'Chase Amazon', frequency: '18th', amountDue: 0, isPaid: false, dueDay: 18 },
@@ -498,7 +508,7 @@ function EditableAmount({ value, onSave, isDebt }: { value: number; onSave: (v:n
 
 export default function App(){
   const [liquid, setLiquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-liquid'); return s?JSON.parse(s):INITIAL_LIQUID; } catch{ return INITIAL_LIQUID; } });
-  const [illiquid, setIlliquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-illiquid'); return s?JSON.parse(s):INITIAL_ILLIQUID; } catch{ return INITIAL_ILLIQUID; } });
+  const [illiquid, setIlliquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-illiquid'); return s?normalizeIlliquidAccounts(JSON.parse(s)):INITIAL_ILLIQUID; } catch{ return INITIAL_ILLIQUID; } });
   const [bills, setBills] = React.useState<Bill[]>(()=> { try{ const s=localStorage.getItem('fam-bills'); return s?JSON.parse(s):INITIAL_BILLS; } catch{ return INITIAL_BILLS; } });
   const [monthly, setMonthly] = React.useState<MonthlyRecord[]>(()=> { try{ const s=localStorage.getItem('fam-monthly'); return s?JSON.parse(s):INITIAL_MONTHLY; } catch{ return INITIAL_MONTHLY; } });
   const [netWorthHistory, setNetWorthHistory] = React.useState<{date:string, timestamp:number, netWorth:number, liquid:number, illiquid:number}[]>(()=> { try { const s=localStorage.getItem('fam-nw-history'); return s?JSON.parse(s):[]; } catch { return []; } });
@@ -611,7 +621,7 @@ export default function App(){
     if (!pendingRestore) return;
     const data = pendingRestore;
     if (data.liquid) setLiquid(data.liquid);
-    if (data.illiquid) setIlliquid(data.illiquid);
+    if (data.illiquid) setIlliquid(normalizeIlliquidAccounts(data.illiquid));
     if (data.bills) setBills(data.bills);
     if (data.tipOverrides) {
       tipOverridesRef.current = data.tipOverrides;
@@ -734,7 +744,7 @@ export default function App(){
             setCategoryOverrides(nextCatOverrides);
           }
           if (d.liquid) setLiquid(d.liquid); 
-          if (d.illiquid) setIlliquid(d.illiquid); 
+          if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
           if (d.transactions && Array.isArray(d.transactions)) {
             mergedTx = d.transactions.map((t: Transaction) => {
@@ -784,7 +794,7 @@ export default function App(){
             setCategoryOverrides(nextCatOverrides);
           }
           if (d.liquid) setLiquid(d.liquid); 
-          if (d.illiquid) setIlliquid(d.illiquid); 
+          if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
           if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips, nextCatOverrides)); 
           if (d.categories) setCategories(d.categories); 
