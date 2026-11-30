@@ -25,10 +25,12 @@ type Transaction = {
   account: string;
   type: 'income'|'expense';
   learnedRule?: boolean;
+  manualCategory?: boolean;
   status?: string;
   source?: string;
 };
 type TipOverride = { amount: number; status: string; updatedAt: number };
+type CategoryOverride = { category: string; type?: 'income' | 'expense'; updatedAt: number };
 type BannerNotice = { type: 'success' | 'error' | 'info'; message: string };
 type ConfirmDialogState = {
   title: string;
@@ -111,6 +113,14 @@ const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct'
 
 function isNonLearnedCategory(categoryName?: string): boolean {
   return String(categoryName || '').trim().toLowerCase() === 'gifts';
+}
+
+function getTxKeys(tx: { id?: string; externalMessageId?: string; dbId?: string | number }): string[] {
+  return [
+    tx.id ? String(tx.id) : '',
+    tx.externalMessageId ? String(tx.externalMessageId) : '',
+    tx.dbId !== undefined && tx.dbId !== null ? String(tx.dbId) : '',
+  ].filter(Boolean);
 }
 
 function splitCsvRow(row: string): string[] {
@@ -207,22 +217,54 @@ function getCleanCategory(description: string, rawCategory: string, amount: numb
   return { category: 'Other', fromLearned: false };
 }
 
-function applyTipOverrideIfAny(tx: Transaction, tipMap: Record<string, TipOverride>): Transaction {
-  const keys = [tx.id, tx.externalMessageId, tx.dbId !== undefined ? String(tx.dbId) : ''].filter(Boolean) as string[];
+function applyOverridesIfAny(
+  tx: Transaction,
+  tipMap: Record<string, TipOverride>,
+  categoryMap: Record<string, CategoryOverride> = {}
+): Transaction {
+  const keys = getTxKeys(tx);
+  let next = { ...tx };
+
   for (const k of keys) {
     const ov = tipMap[k];
     if (ov) {
-      return {
-        ...tx,
+      next = {
+        ...next,
         amount: ov.amount,
         status: ov.status || 'cleared',
       };
+      break;
     }
   }
-  return tx;
+
+  for (const k of keys) {
+    const catOv = categoryMap[k];
+    if (catOv && catOv.category) {
+      const skipLearn = isNonLearnedCategory(catOv.category);
+      next = {
+        ...next,
+        category: catOv.category,
+        type: catOv.type || (catOv.category === 'Income' ? 'income' : catOv.category === 'Transfers' ? next.type : 'expense'),
+        manualCategory: true,
+        learnedRule: skipLearn ? false : next.learnedRule,
+      };
+      break;
+    }
+  }
+
+  if (isNonLearnedCategory(next.category)) {
+    next.learnedRule = false;
+  }
+
+  return next;
 }
 
-function mapDbTransaction(row: any, learnedMap: Record<string, string>, tipMap: Record<string, TipOverride> = {}): Transaction {
+function mapDbTransaction(
+  row: any,
+  learnedMap: Record<string, string>,
+  tipMap: Record<string, TipOverride> = {},
+  categoryMap: Record<string, CategoryOverride> = {}
+): Transaction {
   const description = String(row.merchant || row.subject || 'TRANSACTION').toUpperCase().trim();
   const isDeposit = row.entry_type === 'deposit' || (row.entry_type !== 'expense' && Number(row.signed_amount) > 0);
   const rawAmt = row.signed_amount !== undefined && row.signed_amount !== null
@@ -230,7 +272,9 @@ function mapDbTransaction(row: any, learnedMap: Record<string, string>, tipMap: 
     : Number(row.amount || 0);
   const absAmt = Math.abs(isNaN(rawAmt) ? 0 : rawAmt);
   const signedAmount = isDeposit ? absAmt : -absAmt;
-  const clean = getCleanCategory(description, '', signedAmount, learnedMap);
+  const clean = getCleanCategory(description, row.category || '', signedAmount, learnedMap);
+  const dbCat = typeof row.category === 'string' && row.category.trim() ? row.category.trim() : clean.category;
+  const fromLearned = !(typeof row.category === 'string' && row.category.trim()) && clean.fromLearned;
 
   const tx: Transaction = {
     id: String(row.external_message_id || row.id),
@@ -239,31 +283,43 @@ function mapDbTransaction(row: any, learnedMap: Record<string, string>, tipMap: 
     date: parseDateToISO(row.tx_date || row.email_received || row.created_at || ''),
     description,
     amount: signedAmount,
-    category: clean.category,
-    learnedRule: clean.fromLearned,
+    category: isNonLearnedCategory(dbCat) ? 'Gifts' : dbCat,
+    learnedRule: isNonLearnedCategory(dbCat) ? false : fromLearned,
     account: row.account || row.source || 'Email Ingest',
     type: isDeposit ? 'income' : 'expense',
     status: row.status || 'cleared',
     source: row.source || '',
   };
 
-  return applyTipOverrideIfAny(tx, tipMap);
+  return applyOverridesIfAny(tx, tipMap, categoryMap);
 }
 
-function mergeTransactionsList(existing: Transaction[], incoming: Transaction[], tipMap: Record<string, TipOverride> = {}): Transaction[] {
+function mergeTransactionsList(
+  existing: Transaction[],
+  incoming: Transaction[],
+  tipMap: Record<string, TipOverride> = {},
+  categoryMap: Record<string, CategoryOverride> = {}
+): Transaction[] {
   const byId = new Map<string, Transaction>();
-  existing.forEach(t => byId.set(t.id, applyTipOverrideIfAny(t, tipMap)));
+  existing.forEach(t => byId.set(t.id, applyOverridesIfAny(t, tipMap, categoryMap)));
   incoming.forEach(t => {
     const prev = byId.get(t.id);
+    const hasManualCategory = Boolean(prev?.manualCategory) || getTxKeys(t).some(k => Boolean(categoryMap[k]));
     const mergedItem: Transaction = {
       ...prev,
       ...t,
       dbId: t.dbId ?? prev?.dbId,
       externalMessageId: t.externalMessageId ?? prev?.externalMessageId,
+      category: hasManualCategory && prev?.category ? prev.category : t.category,
+      type: hasManualCategory && prev?.type ? prev.type : t.type,
+      manualCategory: hasManualCategory,
+      learnedRule: hasManualCategory || isNonLearnedCategory(hasManualCategory && prev?.category ? prev.category : t.category)
+        ? false
+        : (t.learnedRule ?? prev?.learnedRule),
       status: prev?.status === 'cleared' && t.status === 'pending_tip' ? 'cleared' : (t.status || prev?.status || 'cleared'),
       amount: prev?.status === 'cleared' && t.status === 'pending_tip' ? prev.amount : t.amount,
     };
-    byId.set(t.id, applyTipOverrideIfAny(mergedItem, tipMap));
+    byId.set(t.id, applyOverridesIfAny(mergedItem, tipMap, categoryMap));
   });
   return Array.from(byId.values()).sort((a, b) => b.date.localeCompare(a.date));
 }
@@ -470,6 +526,15 @@ export default function App(){
     localStorage.setItem('fam-tip-overrides', JSON.stringify(tipOverrides));
   }, [tipOverrides]);
 
+  const [categoryOverrides, setCategoryOverrides] = React.useState<Record<string, CategoryOverride>>(() => {
+    try { return JSON.parse(localStorage.getItem('fam-category-overrides') || '{}'); } catch { return {}; }
+  });
+  const categoryOverridesRef = React.useRef<Record<string, CategoryOverride>>(categoryOverrides);
+  React.useEffect(() => {
+    categoryOverridesRef.current = categoryOverrides;
+    localStorage.setItem('fam-category-overrides', JSON.stringify(categoryOverrides));
+  }, [categoryOverrides]);
+
   const [tipEditTx, setTipEditTx] = React.useState<Transaction | null>(null);
   const [tipFinalInput, setTipFinalInput] = React.useState<string>('');
   const [tipAmountInput, setTipAmountInput] = React.useState<string>('');
@@ -506,7 +571,7 @@ export default function App(){
 
   const exportBackup = ()=> {
     try {
-      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, tipOverrides, netWorthHistory, exportedAt: new Date().toISOString(), version: 3 };
+      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, tipOverrides, categoryOverrides, netWorthHistory, exportedAt: new Date().toISOString(), version: 4 };
       const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
       const url = URL.createObjectURL(blob);
       const a=document.createElement('a');
@@ -552,6 +617,10 @@ export default function App(){
       tipOverridesRef.current = data.tipOverrides;
       setTipOverrides(data.tipOverrides);
     }
+    if (data.categoryOverrides) {
+      categoryOverridesRef.current = data.categoryOverrides;
+      setCategoryOverrides(data.categoryOverrides);
+    }
     if (data.transactions) setTransactions(data.transactions);
     if (data.categories) setCategories(data.categories);
     if (data.learned) setLearned(data.learned);
@@ -565,7 +634,8 @@ export default function App(){
       const s=localStorage.getItem('fam-trans');
       const parsed = s ? JSON.parse(s) : [];
       const tMap = JSON.parse(localStorage.getItem('fam-tip-overrides') || '{}');
-      return Array.isArray(parsed) ? parsed.map((t: Transaction) => applyTipOverrideIfAny(t, tMap)) : [];
+      const cMap = JSON.parse(localStorage.getItem('fam-category-overrides') || '{}');
+      return Array.isArray(parsed) ? parsed.map((t: Transaction) => applyOverridesIfAny(t, tMap, cMap)) : [];
     } catch{ return []; }
   });
   const [categories, setCategories] = React.useState<Category[]>(()=> { try{ const s=localStorage.getItem('fam-cats'); return s?JSON.parse(s):INITIAL_CATEGORIES; } catch{ return INITIAL_CATEGORIES; } });
@@ -638,6 +708,7 @@ export default function App(){
 
         let nextLearned = learnedRef.current;
         let nextTips = tipOverridesRef.current;
+        let nextCatOverrides = categoryOverridesRef.current;
         let mergedTx: Transaction[] = [];
 
         if (blobRes.data?.data && Object.keys(blobRes.data.data).length>0) { 
@@ -657,12 +728,17 @@ export default function App(){
             tipOverridesRef.current = nextTips;
             setTipOverrides(nextTips);
           }
+          if (d.categoryOverrides) {
+            nextCatOverrides = { ...d.categoryOverrides, ...nextCatOverrides };
+            categoryOverridesRef.current = nextCatOverrides;
+            setCategoryOverrides(nextCatOverrides);
+          }
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
           if (d.transactions && Array.isArray(d.transactions)) {
             mergedTx = d.transactions.map((t: Transaction) => {
-              const adjusted = applyTipOverrideIfAny(t, nextTips);
+              const adjusted = applyOverridesIfAny(t, nextTips, nextCatOverrides);
               return isNonLearnedCategory(adjusted.category) ? { ...adjusted, learnedRule: false } : adjusted;
             });
           }
@@ -673,8 +749,8 @@ export default function App(){
         }
 
         if (txRes.data && Array.isArray(txRes.data)) {
-          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned, nextTips));
-          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips);
+          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned, nextTips, nextCatOverrides));
+          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips, nextCatOverrides);
         }
 
         if (mergedTx.length > 0) {
@@ -696,15 +772,21 @@ export default function App(){
           if (remoteTime && remoteTime <= lastPushTime.current) return; 
           isApplyingRemote.current = true; 
           let nextTips = tipOverridesRef.current;
+          let nextCatOverrides = categoryOverridesRef.current;
           if (d.tipOverrides) {
             nextTips = { ...d.tipOverrides, ...nextTips };
             tipOverridesRef.current = nextTips;
             setTipOverrides(nextTips);
           }
+          if (d.categoryOverrides) {
+            nextCatOverrides = { ...d.categoryOverrides, ...nextCatOverrides };
+            categoryOverridesRef.current = nextCatOverrides;
+            setCategoryOverrides(nextCatOverrides);
+          }
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips)); 
+          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips, nextCatOverrides)); 
           if (d.categories) setCategories(d.categories); 
           if (d.learned) {
             const sanitizedLearned: Record<string, string> = {};
@@ -728,8 +810,8 @@ export default function App(){
             return;
           }
           if (payload.new) {
-            const mapped = mapDbTransaction(payload.new, learnedRef.current, tipOverridesRef.current);
-            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current));
+            const mapped = mapDbTransaction(payload.new, learnedRef.current, tipOverridesRef.current, categoryOverridesRef.current);
+            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current, categoryOverridesRef.current));
             setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
           }
         } catch(e){ console.error('transactions realtime error', e); }
@@ -744,7 +826,7 @@ export default function App(){
     if (isInitialCloudLoad.current) return; 
     if (isApplyingRemote.current) return; 
     setCloudStatus('syncing'); 
-    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, netWorthHistory }; 
+    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, categoryOverrides: categoryOverridesRef.current, netWorthHistory }; 
     const t = setTimeout(async ()=> { 
       try { 
         const now = Date.now(); 
@@ -756,7 +838,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, netWorthHistory]);
+  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, categoryOverrides, netWorthHistory]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -1174,8 +1256,17 @@ export default function App(){
       account: 'Manual',
       type: newTx.type,
       learnedRule: false,
+      manualCategory: true,
       status: 'cleared',
     };
+    setCategoryOverrides(prev => {
+      const next = {
+        ...prev,
+        [tx.id]: { category: tx.category, type: tx.type, updatedAt: Date.now() },
+      };
+      categoryOverridesRef.current = next;
+      return next;
+    });
     setTransactions(prev=> [tx, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
     setShowAddTx(false);
     setNewTx({date: new Date().toISOString().slice(0,10), description:'', amount:'', category:'Other', type:'expense'});
@@ -1196,6 +1287,16 @@ export default function App(){
       externalMessageId: undefined,
       date: defaultDate,
     };
+    if (dup.manualCategory) {
+      setCategoryOverrides(prev => {
+        const next = {
+          ...prev,
+          [dup.id]: { category: dup.category, type: dup.type, updatedAt: Date.now() },
+        };
+        categoryOverridesRef.current = next;
+        return next;
+      });
+    }
     setTransactions(prev=> [dup, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
     setHighlightedTxId(dup.id);
     setTimeout(() => setHighlightedTxId(null), 2500);
@@ -1315,6 +1416,7 @@ export default function App(){
           categories,
           learned,
           tipOverrides: nextOverrides,
+          categoryOverrides: categoryOverridesRef.current,
           netWorthHistory,
         },
         updated_at: new Date().toISOString(),
@@ -2084,7 +2186,7 @@ export default function App(){
                   <thead className="bg-slate-50"><tr><th className="text-left px-4 py-2.5">Date</th><th className="text-left px-3 py-2.5">Description</th><th className="text-right px-3 py-2.5">Amount</th><th className="text-left px-3 py-2.5">Category - editable</th><th className="px-4"></th></tr></thead>
                   <tbody>
                     {filteredTransactions.map(t=> {
-                      const isLearnedMatch = !isNonLearnedCategory(t.category) && Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
+                      const isLearnedMatch = !t.manualCategory && !isNonLearnedCategory(t.category) && Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
                       return (
                         <tr key={t.id} className={`border-t transition-colors ${highlightedTxId === t.id ? 'bg-emerald-50/90' : ''}`}>
                           <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">{t.date}</td>
@@ -2119,7 +2221,19 @@ export default function App(){
                                 const newCat = e.target.value;
                                 const newType = newCat==='Income' ? 'income' as const : newCat==='Transfers' ? t.type : 'expense' as const;
                                 const skipLearn = isNonLearnedCategory(newCat);
-                                setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, learnedRule: !skipLearn}:x));
+                                const catOverrideEntry: CategoryOverride = {
+                                  category: newCat,
+                                  type: newType,
+                                  updatedAt: Date.now(),
+                                };
+                                setCategoryOverrides(prev => {
+                                  const next = { ...prev };
+                                  getTxKeys(t).forEach(k => { next[k] = catOverrideEntry; });
+                                  categoryOverridesRef.current = next;
+                                  localStorage.setItem('fam-category-overrides', JSON.stringify(next));
+                                  return next;
+                                });
+                                setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, manualCategory:true, learnedRule:false}:x));
                                 if (!skipLearn) {
                                   const key = t.description.toUpperCase().trim();
                                   const baseKey = key.replace(/#\d+/g,'').replace(/\s+\d+$/g,'').trim().replace(/\s+/g,' ');
@@ -2136,7 +2250,7 @@ export default function App(){
                                 showNotice(
                                   'success',
                                   skipLearn
-                                    ? `Updated "${t.description}" to ${newCat} (not saved as a learned merchant rule).`
+                                    ? `Updated "${t.description}" to ${newCat} (synced per-transaction, not saved as a learned merchant rule).`
                                     : `Updated "${t.description}" to ${newCat} and saved merchant rule.`
                                 );
                               }}
