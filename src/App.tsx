@@ -52,7 +52,7 @@ const INITIAL_LIQUID: Account[] = [
 ];
 const INITIAL_ILLIQUID: Account[] = [
   { id: 'ill-1', name: 'Leesa Empower Retirement', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
-  { id: 'ill-2', name: 'Craig Fidelity Retirement', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
+  { id: 'ill-2', name: 'Craig Schwab Retirement', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
   { id: 'ill-3', name: 'Traditional IRA', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
   { id: 'ill-4', name: 'Fundrise', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
   { id: 'ill-5', name: 'Real Estate Value', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
