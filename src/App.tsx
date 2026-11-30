@@ -408,7 +408,6 @@ export default function App(){
   const [netWorthHistory, setNetWorthHistory] = React.useState<{date:string, timestamp:number, netWorth:number, liquid:number, illiquid:number}[]>(()=> { try { const s=localStorage.getItem('fam-nw-history'); return s?JSON.parse(s):[]; } catch { return []; } });
   const [cloudStatus, setCloudStatus] = React.useState<'offline'|'syncing'|'synced'|'error'>('syncing');
   const [lastSync, setLastSync] = React.useState<string>('');
-  const [lastImport, setLastImport] = React.useState<string>(()=> { try { return localStorage.getItem('fam-last-import') || ''; } catch { return ''; } });
   const isInitialCloudLoad = React.useRef(true);
   const isApplyingRemote = React.useRef(false);
   const lastPushTime = React.useRef(0);
@@ -436,7 +435,7 @@ export default function App(){
 
   const exportBackup = ()=> {
     try {
-      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, netWorthHistory, lastImport, exportedAt: new Date().toISOString(), version: 3 };
+      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, netWorthHistory, exportedAt: new Date().toISOString(), version: 3 };
       const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
       const url = URL.createObjectURL(blob);
       const a=document.createElement('a');
@@ -473,7 +472,6 @@ export default function App(){
     if (data.categories) setCategories(data.categories);
     if (data.learned) setLearned(data.learned);
     if (data.netWorthHistory) setNetWorthHistory(data.netWorthHistory);
-    if (data.lastImport) setLastImport(data.lastImport);
     setPendingRestore(null);
     showNotice('success', `Restored ${data.transactions?.length || 0} transactions from backup.`);
   };
@@ -557,7 +555,6 @@ export default function App(){
           if (d.transactions && Array.isArray(d.transactions)) mergedTx = d.transactions;
           if (d.categories) setCategories(d.categories); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
-          if ((d as any).lastImport) setLastImport((d as any).lastImport);
           setLastSync(new Date(blobRes.data.updated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
           setTimeout(()=> { isApplyingRemote.current = false; }, 2000);
         }
@@ -595,7 +592,6 @@ export default function App(){
             setLearned(d.learned);
           } 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
-          if ((d as any).lastImport) setLastImport((d as any).lastImport); 
           setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
           setCloudStatus('synced'); 
           setTimeout(()=> { isApplyingRemote.current = false; }, 2000); 
@@ -625,7 +621,7 @@ export default function App(){
     if (isInitialCloudLoad.current) return; 
     if (isApplyingRemote.current) return; 
     setCloudStatus('syncing'); 
-    const payload = { liquid, illiquid, bills, transactions, categories, learned, netWorthHistory, lastImport }; 
+    const payload = { liquid, illiquid, bills, transactions, categories, learned, netWorthHistory }; 
     const t = setTimeout(async ()=> { 
       try { 
         const now = Date.now(); 
@@ -637,7 +633,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, netWorthHistory, lastImport]);
+  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, netWorthHistory]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -645,7 +641,6 @@ export default function App(){
   React.useEffect(()=>{ localStorage.setItem('fam-monthly', JSON.stringify(monthly)); }, [monthly]);
   React.useEffect(()=>{ localStorage.setItem('fam-trans', JSON.stringify(transactions)); }, [transactions]);
   React.useEffect(()=>{ localStorage.setItem('fam-cats', JSON.stringify(categories)); }, [categories]);
-  React.useEffect(()=>{ if(lastImport) localStorage.setItem('fam-last-import', lastImport); }, [lastImport]);
 
   const activeOverviewYear = React.useMemo(() => {
     const nowYear = new Date().getFullYear();
@@ -1031,7 +1026,6 @@ export default function App(){
     const newOnes = csvPreview.filter(t=>!existingKeys.has(`${t.date}|${t.description}|${t.amount}`));
     const merged = [...newOnes,...transactions].sort((a,b)=> b.date.localeCompare(a.date));
     setTransactions(merged);
-    setLastImport(nowStr());
     setCsvPreview(null);
     showNotice('success', `Imported ${newOnes.length} new transactions (${csvPreview.length - newOnes.length} duplicates skipped).`);
   };
@@ -1257,7 +1251,9 @@ export default function App(){
             <div className="w-9 h-9 rounded-xl bg-slate-900 text-white grid place-items-center font-black">R</div>
             <div>
               <h1 className="text-[15px] font-bold">Rother Family Finance</h1>
-              <p className="text-[11px] text-slate-500">{lastImport ? `Last import: ${lastImport}` : nowStr()}</p>
+              <p className="text-[11px] text-slate-500">
+                {lastSync ? `Live sync active · Updated ${lastSync}` : `Live email sync · ${transactions.length} txns`}
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
