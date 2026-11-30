@@ -8,7 +8,7 @@ const CLOUD_ID = 'rother_main';
 const TRANSACTIONS_TABLE = 'transactions';
 
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, PieChart, Pie, Cell, Legend } from 'recharts';
-import { Wallet, Home, Plus, Search, Cloud, CloudOff, RefreshCw, AlertTriangle, CheckCircle2, Info, Sparkles, X } from 'lucide-react';
+import { Wallet, Home, Plus, Search, Cloud, CloudOff, RefreshCw, AlertTriangle, CheckCircle2, Info, Sparkles, X, ChevronDown, Upload, Download, LogOut } from 'lucide-react';
 
 type Account = { id: string; name: string; amount: number; asOf: string; history: {date:string; amount:number}[]; type: string; isDebt?: boolean };
 type Bill = { id: string; name: string; frequency: string; amountDue: number; isPaid: boolean; dueDay?: number; dueMonth?: number };
@@ -101,12 +101,17 @@ const INITIAL_CATEGORIES: Category[] = [
   { name: 'Auto Loans', lastMonth: 0, currentMonth: 0, color: '#6b7280' },
   { name: 'Housing', lastMonth: 0, currentMonth: 0, color: '#f97316' },
   { name: 'Bills & Fees', lastMonth: 0, currentMonth: 0, color: '#14b8a6' },
+  { name: 'Gifts', lastMonth: 0, currentMonth: 0, color: '#f43f5e' },
   { name: 'Transfers', lastMonth: 0, currentMonth: 0, color: '#94a3b8' },
   { name: 'Other', lastMonth: 0, currentMonth: 0, color: '#cbd5e1' },
   { name: 'Income', lastMonth: 0, currentMonth: 0, color: '#059669' },
 ];
 const FREQUENCIES = ['1st','8th','15th','16th','18th','24th','Monthly','Quarterly','Bi-Yearly','Yearly','Rarely'];
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function isNonLearnedCategory(categoryName?: string): boolean {
+  return String(categoryName || '').trim().toLowerCase() === 'gifts';
+}
 
 function splitCsvRow(row: string): string[] {
   const result: string[] = []; let cur=''; let inQuotes=false;
@@ -124,15 +129,17 @@ function parseAmount(raw: string): number { if(!raw) return 0; const cleaned=raw
 function matchLearnedCategory(description: string, learnedMap: Record<string, string>): string | null {
   const key = (description || '').toUpperCase().trim();
   if (!key) return null;
-  if (learnedMap[key]) return learnedMap[key];
+  const pick = (cat?: string) => (cat && !isNonLearnedCategory(cat) ? cat : null);
+
+  if (learnedMap[key]) return pick(learnedMap[key]);
   const baseKey = key.replace(/#\d+/g, '').replace(/\s+\d+$/g, '').trim().replace(/\s+/g, ' ');
   const baseKey2 = baseKey.replace(/#.*$/, '').trim();
-  if (learnedMap[baseKey]) return learnedMap[baseKey];
-  if (learnedMap[baseKey2]) return learnedMap[baseKey2];
+  if (learnedMap[baseKey]) return pick(learnedMap[baseKey]);
+  if (learnedMap[baseKey2]) return pick(learnedMap[baseKey2]);
   const merchant = baseKey2.split(' ')[0];
   if (merchant.length > 3) {
     for (const [k, v] of Object.entries(learnedMap)) {
-      if (k.startsWith(merchant)) return v;
+      if (k.startsWith(merchant)) return pick(v);
     }
   }
   return null;
@@ -253,7 +260,6 @@ function mergeTransactionsList(existing: Transaction[], incoming: Transaction[],
       ...t,
       dbId: t.dbId ?? prev?.dbId,
       externalMessageId: t.externalMessageId ?? prev?.externalMessageId,
-      // Prefer explicit 'cleared' status when either side has cleared a pending_tip
       status: prev?.status === 'cleared' && t.status === 'pending_tip' ? 'cleared' : (t.status || prev?.status || 'cleared'),
       amount: prev?.status === 'cleared' && t.status === 'pending_tip' ? prev.amount : t.amount,
     };
@@ -446,6 +452,10 @@ export default function App(){
   const isApplyingRemote = React.useRef(false);
   const lastPushTime = React.useRef(0);
 
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const menuRef = React.useRef<HTMLDivElement | null>(null);
+  const importInputRef = React.useRef<HTMLInputElement | null>(null);
+
   const [banner, setBanner] = React.useState<BannerNotice | null>(null);
   const [confirmDialog, setConfirmDialog] = React.useState<ConfirmDialogState | null>(null);
   const [confirmStepTwo, setConfirmStepTwo] = React.useState(false);
@@ -465,6 +475,24 @@ export default function App(){
   const [tipAmountInput, setTipAmountInput] = React.useState<string>('');
   const [savingTip, setSavingTip] = React.useState(false);
   const [onlyPendingTip, setOnlyPendingTip] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
 
   const showNotice = React.useCallback((type: 'success' | 'error' | 'info', message: string) => {
     setBanner({ type, message });
@@ -503,6 +531,15 @@ export default function App(){
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleLogout = async () => {
+    try {
+      sessionStorage.removeItem('fam-auth');
+      localStorage.removeItem('fam-auth');
+      await supabase.auth.signOut();
+    } catch {}
+    location.reload();
   };
 
   const applyPendingRestore = () => {
@@ -546,7 +583,14 @@ export default function App(){
   const [newCatName, setNewCatName] = React.useState('');
   const [newCatColor, setNewCatColor] = React.useState('#10b981');
   const [learned, setLearned] = React.useState<Record<string,string>>(()=> {
-    try { return JSON.parse(localStorage.getItem('fam-learned')||'{}'); } catch { return {}; }
+    try {
+      const raw = JSON.parse(localStorage.getItem('fam-learned')||'{}');
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (!isNonLearnedCategory(v as string)) cleaned[k] = v as string;
+      }
+      return cleaned;
+    } catch { return {}; }
   });
   const learnedRef = React.useRef<Record<string, string>>(learned);
   React.useEffect(()=>{
@@ -600,9 +644,13 @@ export default function App(){
           const d = blobRes.data.data as any; 
           isApplyingRemote.current = true;
           if (d.learned) {
-            nextLearned = d.learned;
-            learnedRef.current = d.learned;
-            setLearned(d.learned);
+            const sanitizedLearned: Record<string, string> = {};
+            for (const [k, v] of Object.entries(d.learned)) {
+              if (!isNonLearnedCategory(v as string)) sanitizedLearned[k] = v as string;
+            }
+            nextLearned = sanitizedLearned;
+            learnedRef.current = sanitizedLearned;
+            setLearned(sanitizedLearned);
           }
           if (d.tipOverrides) {
             nextTips = { ...d.tipOverrides, ...nextTips };
@@ -613,7 +661,10 @@ export default function App(){
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
           if (d.transactions && Array.isArray(d.transactions)) {
-            mergedTx = d.transactions.map((t: Transaction) => applyTipOverrideIfAny(t, nextTips));
+            mergedTx = d.transactions.map((t: Transaction) => {
+              const adjusted = applyTipOverrideIfAny(t, nextTips);
+              return isNonLearnedCategory(adjusted.category) ? { ...adjusted, learnedRule: false } : adjusted;
+            });
           }
           if (d.categories) setCategories(d.categories); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
@@ -656,8 +707,12 @@ export default function App(){
           if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips)); 
           if (d.categories) setCategories(d.categories); 
           if (d.learned) {
-            learnedRef.current = d.learned;
-            setLearned(d.learned);
+            const sanitizedLearned: Record<string, string> = {};
+            for (const [k, v] of Object.entries(d.learned)) {
+              if (!isNonLearnedCategory(v as string)) sanitizedLearned[k] = v as string;
+            }
+            learnedRef.current = sanitizedLearned;
+            setLearned(sanitizedLearned);
           } 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
           setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
@@ -1098,38 +1153,6 @@ export default function App(){
     showNotice('success', `Imported ${newOnes.length} new transactions (${csvPreview.length - newOnes.length} duplicates skipped).`);
   };
 
-  const resetToBlankSlate = () => {
-    localStorage.clear();
-    setLiquid(INITIAL_LIQUID);
-    setIlliquid(INITIAL_ILLIQUID);
-    setBills(INITIAL_BILLS);
-    setMonthly(INITIAL_MONTHLY);
-    setTransactions([]);
-    setCategories(INITIAL_CATEGORIES);
-    setNetWorthHistory([]);
-    setLearned({});
-    tipOverridesRef.current = {};
-    setTipOverrides({});
-    setOnlyPendingTip(false);
-    showNotice('info', 'All data cleared locally. Cloud sync will update in 2 seconds. Import a backup JSON anytime to restore.');
-  };
-
-  const openResetConfirm = () => {
-    setConfirmStepTwo(false);
-    setConfirmDialog({
-      title: 'Reset All Data to Blank Slate?',
-      body: `This will permanently delete all ${transactions.length} transactions, account balances, bills, and history from this device and cloud sync.`,
-      confirmLabel: 'Continue',
-      tone: 'danger',
-      requireDoubleConfirm: true,
-      onConfirm: () => {
-        resetToBlankSlate();
-        setConfirmDialog(null);
-        setConfirmStepTwo(false);
-      },
-    });
-  };
-
   const addManualTransaction = () => {
     if (!newTx.description.trim() || !newTx.amount) {
       setAddTxError('Please enter both a description and a non-zero amount.');
@@ -1235,7 +1258,6 @@ export default function App(){
 
     setSavingTip(true);
 
-    // Record durable tip override across reloads & merges
     const overrideEntry: TipOverride = {
       amount: finalSigned,
       status: 'cleared',
@@ -1264,7 +1286,6 @@ export default function App(){
     setTimeout(() => setHighlightedTxId(null), 2500);
 
     try {
-      // Update public.transactions using whichever identifier matches cleanly
       let updateQuery = supabase
         .from(TRANSACTIONS_TABLE)
         .update({
@@ -1283,7 +1304,6 @@ export default function App(){
 
       const { error } = await updateQuery.select();
 
-      // Immediately push updated state to CLOUD_TABLE so reloads/other devices have the confirmed amount
       lastPushTime.current = Date.now();
       await supabase.from(CLOUD_TABLE).upsert({
         id: CLOUD_ID,
@@ -1404,14 +1424,72 @@ export default function App(){
               <div className="px-3 py-1.5 rounded-full bg-slate-900 text-white text-xs">{fmt(netWorth)}</div>
               <div className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-[11px] border">{fmt(trueLiquidCash)}</div>
             </div>
-            <button onClick={exportBackup} className="px-3 py-2 rounded-xl bg-emerald-600 text-white border text-xs font-semibold hover:bg-emerald-700">Export</button>
-            <label className="px-3 py-2 rounded-xl bg-white border text-xs cursor-pointer hover:bg-slate-50">
-              Import
-              <input type="file" accept=".json" className="hidden" onChange={e=>{ const f=e.target.files?.[0]; if(f) importBackup(f); e.target.value=''; }}/>
-            </label>
-            <button onClick={async ()=>{ try{ sessionStorage.removeItem('fam-auth'); await supabase.auth.signOut(); }catch{} location.reload(); }} className="px-3 py-2 rounded-xl bg-white border text-xs hover:bg-slate-50">Lock</button>
-            <button onClick={async ()=>{ try{ sessionStorage.removeItem('fam-auth'); localStorage.removeItem('fam-auth'); await supabase.auth.signOut(); }catch{} location.reload(); }} className="px-3 py-2 rounded-xl bg-slate-100 border text-xs font-medium text-slate-700 hover:bg-slate-200">Logout</button>
-            <button onClick={openResetConfirm} className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold hover:bg-red-100">Reset</button>
+
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json"
+              className="hidden"
+              onChange={e=>{ const f=e.target.files?.[0]; if(f) importBackup(f); e.target.value=''; }}
+            />
+
+            <div ref={menuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setMenuOpen(o => !o)}
+                aria-expanded={menuOpen}
+                aria-haspopup="menu"
+                className="px-3.5 py-2 rounded-xl bg-white border text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-1.5"
+              >
+                <span>Account & Data</span>
+                <ChevronDown size={14} className={`transition-transform ${menuOpen ? 'rotate-180' : ''}`} />
+              </button>
+
+              {menuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-48 rounded-2xl bg-white border shadow-lg py-1.5 z-40"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      importInputRef.current?.click();
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                  >
+                    <Upload size={13} className="text-slate-500" />
+                    <span>Import</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      exportBackup();
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                  >
+                    <Download size={13} className="text-emerald-600" />
+                    <span>Export</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleLogout();
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-xs text-red-600 font-medium hover:bg-red-50 flex items-center gap-2"
+                  >
+                    <LogOut size={13} />
+                    <span>Logout</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
         <div className="max-w-[1440px] mx-auto px-4 md:px-8 flex gap-1 overflow-x-auto">
@@ -2006,7 +2084,7 @@ export default function App(){
                   <thead className="bg-slate-50"><tr><th className="text-left px-4 py-2.5">Date</th><th className="text-left px-3 py-2.5">Description</th><th className="text-right px-3 py-2.5">Amount</th><th className="text-left px-3 py-2.5">Category - editable</th><th className="px-4"></th></tr></thead>
                   <tbody>
                     {filteredTransactions.map(t=> {
-                      const isLearnedMatch = Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
+                      const isLearnedMatch = !isNonLearnedCategory(t.category) && Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
                       return (
                         <tr key={t.id} className={`border-t transition-colors ${highlightedTxId === t.id ? 'bg-emerald-50/90' : ''}`}>
                           <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">{t.date}</td>
@@ -2040,19 +2118,27 @@ export default function App(){
                               onChange={e=> {
                                 const newCat = e.target.value;
                                 const newType = newCat==='Income' ? 'income' as const : newCat==='Transfers' ? t.type : 'expense' as const;
-                                setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, learnedRule: true}:x));
-                                const key = t.description.toUpperCase().trim();
-                                const baseKey = key.replace(/#\d+/g,'').replace(/\s+\d+$/g,'').trim().replace(/\s+/g,' ');
-                                const baseKey2 = baseKey.replace(/#.*$/,'').trim();
-                                setLearned(prev=> {
-                                  const next: Record<string, string> = {...prev, [key]: newCat};
-                                  if (baseKey && baseKey!==key) next[baseKey]=newCat;
-                                  if (baseKey2 && baseKey2!==key) next[baseKey2]=newCat;
-                                  return next;
-                                });
+                                const skipLearn = isNonLearnedCategory(newCat);
+                                setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, learnedRule: !skipLearn}:x));
+                                if (!skipLearn) {
+                                  const key = t.description.toUpperCase().trim();
+                                  const baseKey = key.replace(/#\d+/g,'').replace(/\s+\d+$/g,'').trim().replace(/\s+/g,' ');
+                                  const baseKey2 = baseKey.replace(/#.*$/,'').trim();
+                                  setLearned(prev=> {
+                                    const next: Record<string, string> = {...prev, [key]: newCat};
+                                    if (baseKey && baseKey!==key) next[baseKey]=newCat;
+                                    if (baseKey2 && baseKey2!==key) next[baseKey2]=newCat;
+                                    return next;
+                                  });
+                                }
                                 setHighlightedTxId(t.id);
                                 setTimeout(() => setHighlightedTxId(null), 2000);
-                                showNotice('success', `Updated "${t.description}" to ${newCat} and saved merchant rule.`);
+                                showNotice(
+                                  'success',
+                                  skipLearn
+                                    ? `Updated "${t.description}" to ${newCat} (not saved as a learned merchant rule).`
+                                    : `Updated "${t.description}" to ${newCat} and saved merchant rule.`
+                                );
                               }}
                               className="px-2 py-1 rounded-lg border text-[11px] bg-white w-full"
                             >
