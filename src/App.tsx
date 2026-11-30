@@ -418,6 +418,12 @@ export default function App(){
   const [confirmStepTwo, setConfirmStepTwo] = React.useState(false);
   const [pendingRestore, setPendingRestore] = React.useState<any | null>(null);
 
+  const [tipEditTx, setTipEditTx] = React.useState<Transaction | null>(null);
+  const [tipFinalInput, setTipFinalInput] = React.useState<string>('');
+  const [tipAmountInput, setTipAmountInput] = React.useState<string>('');
+  const [savingTip, setSavingTip] = React.useState(false);
+  const [onlyPendingTip, setOnlyPendingTip] = React.useState(false);
+
   const showNotice = React.useCallback((type: 'success' | 'error' | 'info', message: string) => {
     setBanner({ type, message });
   }, []);
@@ -763,14 +769,20 @@ export default function App(){
     };
   }, [bills, currentCalendarMonth]);
 
+  const pendingTipCount = React.useMemo(
+    () => transactions.filter(t => t.status === 'pending_tip').length,
+    [transactions]
+  );
+
   const filteredTransactions = React.useMemo(()=> {
     return transactions.filter(t=>{
       const matchesSearch =!search || t.description.toLowerCase().includes(search.toLowerCase()) || t.category.toLowerCase().includes(search.toLowerCase());
       const matchesCat = filterCat==='All' || t.category===filterCat;
       const matchesMonth =!filterMonth || t.date.startsWith(filterMonth);
-      return matchesSearch && matchesCat && matchesMonth;
+      const matchesTip = !onlyPendingTip || t.status === 'pending_tip';
+      return matchesSearch && matchesCat && matchesMonth && matchesTip;
     });
-  }, [transactions, search, filterCat, filterMonth]);
+  }, [transactions, search, filterCat, filterMonth, onlyPendingTip]);
 
   const [overviewCat, setOverviewCat] = React.useState<string>('All');
   const [overviewDateMode, setOverviewDateMode] = React.useState<'synced' | 'last_month' | 'custom'>('synced');
@@ -1034,6 +1046,7 @@ export default function App(){
     setCategories(INITIAL_CATEGORIES);
     setNetWorthHistory([]);
     setLearned({});
+    setOnlyPendingTip(false);
     showNotice('info', 'All data cleared locally. Cloud sync will update in 2 seconds. Import a backup JSON anytime to restore.');
   };
 
@@ -1074,6 +1087,7 @@ export default function App(){
       account: 'Manual',
       type: newTx.type,
       learnedRule: false,
+      status: 'cleared',
     };
     setTransactions(prev=> [tx, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
     setShowAddTx(false);
@@ -1112,6 +1126,78 @@ export default function App(){
         showNotice('info', `Deleted "${t.description}".`);
       },
     });
+  };
+
+  const openTipCheckEditor = (t: Transaction) => {
+    const currentAbs = Math.abs(Number(t.amount) || 0);
+    setTipEditTx(t);
+    setTipFinalInput(currentAbs.toFixed(2));
+    setTipAmountInput('0.00');
+  };
+
+  const handleFinalTotalChange = (val: string) => {
+    setTipFinalInput(val);
+    if (!tipEditTx) return;
+    const baseAbs = Math.abs(Number(tipEditTx.amount) || 0);
+    const parsedFinal = parseFloat(val);
+    if (!isNaN(parsedFinal) && parsedFinal >= 0) {
+      setTipAmountInput(Math.max(0, parsedFinal - baseAbs).toFixed(2));
+    }
+  };
+
+  const handleTipDollarsChange = (val: string) => {
+    setTipAmountInput(val);
+    if (!tipEditTx) return;
+    const baseAbs = Math.abs(Number(tipEditTx.amount) || 0);
+    const parsedTip = parseFloat(val);
+    if (!isNaN(parsedTip) && parsedTip >= 0) {
+      setTipFinalInput((baseAbs + parsedTip).toFixed(2));
+    }
+  };
+
+  const saveTipCheck = async (confirmAsIs = false) => {
+    if (!tipEditTx) return;
+    const currentAbs = Math.abs(Number(tipEditTx.amount) || 0);
+    const parsedFinal = confirmAsIs ? currentAbs : parseFloat(tipFinalInput);
+    if (isNaN(parsedFinal) || parsedFinal <= 0) {
+      showNotice('error', 'Enter a valid positive final transaction amount.');
+      return;
+    }
+
+    const finalAbs = Math.round(parsedFinal * 100) / 100;
+    const finalSigned = tipEditTx.type === 'income' ? finalAbs : -finalAbs;
+
+    setSavingTip(true);
+    setTransactions(prev =>
+      prev.map(x =>
+        x.id === tipEditTx.id
+          ? { ...x, amount: finalSigned, status: 'cleared' }
+          : x
+      )
+    );
+    setHighlightedTxId(tipEditTx.id);
+    setTimeout(() => setHighlightedTxId(null), 2500);
+
+    try {
+      const { error } = await supabase
+        .from(TRANSACTIONS_TABLE)
+        .update({
+          amount: finalAbs,
+          signed_amount: finalSigned,
+          status: 'cleared',
+        })
+        .or(`external_message_id.eq.${tipEditTx.id},id.eq.${tipEditTx.id}`);
+
+      if (error) {
+        console.warn('Supabase tip update warning:', error.message);
+        showNotice('info', `Updated "${tipEditTx.description}" locally (${error.message}).`);
+      } else {
+        showNotice('success', `Confirmed "${tipEditTx.description}" at ${fmt(finalSigned)} and marked cleared.`);
+      }
+    } finally {
+      setSavingTip(false);
+      setTipEditTx(null);
+    }
   };
 
   const addCategory = () => {
@@ -1153,12 +1239,13 @@ export default function App(){
     });
   };
 
-  const hasActiveFilters = Boolean(search || filterCat !== 'All' || filterMonth);
+  const hasActiveFilters = Boolean(search || filterCat !== 'All' || filterMonth || onlyPendingTip);
   const clearFilters = () => {
     setSearch('');
     setFilterCat('All');
     setFilterYear('All');
     setFilterMonthOnly('All');
+    setOnlyPendingTip(false);
   };
 
   return (
@@ -1237,6 +1324,76 @@ export default function App(){
             <button onClick={() => setBanner(null)} className="p-1 rounded hover:bg-black/5">
               <X size={14} />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tip Check Modal */}
+      {tipEditTx && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs grid place-items-center px-4">
+          <div className="w-full max-w-[400px] rounded-2xl bg-white border shadow-xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                  Pending Tip Check
+                </span>
+                <h3 className="font-bold text-[15px] text-slate-900 mt-1.5">{tipEditTx.description}</h3>
+                <p className="text-[11px] text-slate-500">
+                  {tipEditTx.date} · Current logged amount: <span className="font-semibold text-slate-700">{fmt(tipEditTx.amount)}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTipEditTx(null)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Final Total ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={tipFinalInput}
+                  onChange={e => handleFinalTotalChange(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border text-sm font-semibold bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Added Tip ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={tipAmountInput}
+                  onChange={e => handleTipDollarsChange(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border text-sm font-semibold bg-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 flex-wrap">
+              <button
+                type="button"
+                disabled={savingTip}
+                onClick={() => saveTipCheck(true)}
+                className="px-3 py-2 rounded-xl bg-white border text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Confirm As-Is
+              </button>
+              <button
+                type="button"
+                disabled={savingTip}
+                onClick={() => saveTipCheck(false)}
+                className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-black disabled:opacity-50"
+              >
+                {savingTip ? 'Saving...' : 'Save Final Amount'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1655,6 +1812,17 @@ export default function App(){
             <div className="rounded-2xl bg-white border overflow-hidden">
               <div className="px-5 py-4 border-b flex gap-2 items-center flex-wrap">
                 <button onClick={()=> { setShowAddTx(v=>!v); setAddTxError(''); }} className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold">+ Add Transaction</button>
+                <button
+                  type="button"
+                  onClick={() => setOnlyPendingTip(v => !v)}
+                  className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-colors ${
+                    onlyPendingTip
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  Tip Check ({pendingTipCount})
+                </button>
                 <Search size={14} className="text-slate-400"/>
                 <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search" className="px-3 py-2 rounded-xl bg-slate-50 border text-xs w-[200px]"/>
                 <select value={filterYear} onChange={e=>setFilterYear(e.target.value)} className="px-2.5 py-2 rounded-xl border text-xs bg-white">
@@ -1689,6 +1857,7 @@ export default function App(){
                 <span className="ml-auto text-[11px] font-medium text-slate-600">
                   Showing: {filterMonth ? (filterMonthOnly==='All' ? `${filterYear} Year` : filterMonth) : 'All Time'}
                   {filterCat !== 'All' ? ` · ${filterCat}` : ''}
+                  {onlyPendingTip ? ' · Tip Check Only' : ''}
                   {search ? ` · "${search}"` : ''} ({filteredTransactions.length} txns • {fmt(filteredExpense)} spent)
                 </span>
               </div>
@@ -1731,12 +1900,14 @@ export default function App(){
                             <div className="flex items-center gap-1.5">
                               <span className="truncate" title={t.description}>{t.description}</span>
                               {t.status === 'pending_tip' && (
-                                <span
-                                  title="Pending tip check from dining/POS alert"
-                                  className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-700 border border-amber-200"
+                                <button
+                                  type="button"
+                                  onClick={() => openTipCheckEditor(t)}
+                                  title="Click to confirm or adjust final amount/tip"
+                                  className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 cursor-pointer"
                                 >
                                   Tip Check
-                                </span>
+                                </button>
                               )}
                               {isLearnedMatch && (
                                 <span
