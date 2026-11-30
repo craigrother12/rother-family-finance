@@ -5,6 +5,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const CLOUD_TABLE = 'family_finance';
 const CLOUD_ID = 'rother_main';
+const TRANSACTIONS_TABLE = 'transactions';
 
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, PieChart, Pie, Cell, Legend } from 'recharts';
 import { Wallet, Home, Plus, Search, Cloud, CloudOff, RefreshCw, AlertTriangle, CheckCircle2, Info, Sparkles, X } from 'lucide-react';
@@ -13,7 +14,18 @@ type Account = { id: string; name: string; amount: number; asOf: string; history
 type Bill = { id: string; name: string; frequency: string; amountDue: number; isPaid: boolean; dueDay?: number; dueMonth?: number };
 type MonthlyRecord = { month: string; key?: string; income: number; expense: number; net: number };
 type Category = { name: string; lastMonth: number; currentMonth: number; color: string };
-type Transaction = { id: string; date: string; description: string; amount: number; category: string; account: string; type: 'income'|'expense'; learnedRule?: boolean };
+type Transaction = {
+  id: string;
+  date: string;
+  description: string;
+  amount: number;
+  category: string;
+  account: string;
+  type: 'income'|'expense';
+  learnedRule?: boolean;
+  status?: string;
+  source?: string;
+};
 type BannerNotice = { type: 'success' | 'error' | 'info'; message: string };
 type ConfirmDialogState = {
   title: string;
@@ -183,6 +195,37 @@ function getCleanCategory(description: string, rawCategory: string, amount: numb
   if (d.includes('cinema') || d.includes('movie') || d.includes('spotify') || d.includes('netflix') || d.includes('disney plus') || d.includes('spectrum') || r.includes('entertainment')) return { category: 'Entertainment', fromLearned: false };
   if (d.includes('check paid #') || d.includes('check paid')) return { category: 'Other', fromLearned: false };
   return { category: 'Other', fromLearned: false };
+}
+
+function mapDbTransaction(row: any, learnedMap: Record<string, string>): Transaction {
+  const description = String(row.merchant || row.subject || 'TRANSACTION').toUpperCase().trim();
+  const isDeposit = row.entry_type === 'deposit' || (row.entry_type !== 'expense' && Number(row.signed_amount) > 0);
+  const rawAmt = row.signed_amount !== undefined && row.signed_amount !== null
+    ? Number(row.signed_amount)
+    : Number(row.amount || 0);
+  const absAmt = Math.abs(isNaN(rawAmt) ? 0 : rawAmt);
+  const signedAmount = isDeposit ? absAmt : -absAmt;
+  const clean = getCleanCategory(description, '', signedAmount, learnedMap);
+
+  return {
+    id: String(row.external_message_id || row.id),
+    date: parseDateToISO(row.tx_date || row.email_received || row.created_at || ''),
+    description,
+    amount: signedAmount,
+    category: clean.category,
+    learnedRule: clean.fromLearned,
+    account: row.account || row.source || 'Email Ingest',
+    type: isDeposit ? 'income' : 'expense',
+    status: row.status || 'cleared',
+    source: row.source || '',
+  };
+}
+
+function mergeTransactionsList(existing: Transaction[], incoming: Transaction[]): Transaction[] {
+  const byId = new Map<string, Transaction>();
+  existing.forEach(t => byId.set(t.id, t));
+  incoming.forEach(t => byId.set(t.id, t));
+  return Array.from(byId.values()).sort((a, b) => b.date.localeCompare(a.date));
 }
 
 const fmt = (n: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n);
@@ -447,7 +490,11 @@ export default function App(){
   const [learned, setLearned] = React.useState<Record<string,string>>(()=> {
     try { return JSON.parse(localStorage.getItem('fam-learned')||'{}'); } catch { return {}; }
   });
-  React.useEffect(()=>{ localStorage.setItem('fam-learned', JSON.stringify(learned)); }, [learned]);
+  const learnedRef = React.useRef<Record<string, string>>(learned);
+  React.useEffect(()=>{
+    learnedRef.current = learned;
+    localStorage.setItem('fam-learned', JSON.stringify(learned));
+  }, [learned]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-nw-history', JSON.stringify(netWorthHistory)); }, [netWorthHistory]);
   React.useEffect(()=>{ if (netWorthHistory.length===0 && (liquid.length>0 || illiquid.length>0)) { const totalLiquidAssets = liquid.filter(a=>!a.isDebt).reduce((s,a)=>s+a.amount,0); const totalLiquidDebt = liquid.filter(a=>a.isDebt).reduce((s,a)=>s+a.amount,0); const netLiquid = totalLiquidAssets - totalLiquidDebt; const totalIlliquidAssets = illiquid.filter(a=>!a.isDebt).reduce((s,a)=>s+a.amount,0); const totalIlliquidDebt = illiquid.filter(a=>a.isDebt).reduce((s,a)=>s+a.amount,0); const netIlliquid = totalIlliquidAssets - totalIlliquidDebt; const nw = netLiquid + netIlliquid; if (nw>0) { setNetWorthHistory([{date: new Date().toISOString().slice(0,10), timestamp: Date.now(), netWorth: nw, liquid: netLiquid, illiquid: netIlliquid}]); } } }, []);
@@ -477,49 +524,96 @@ export default function App(){
     const load = async ()=> { 
       try { 
         setCloudStatus('syncing'); 
-        const { data, error } = await supabase.from(CLOUD_TABLE).select('data, updated_at').eq('id', CLOUD_ID).single(); 
-        if (error && error.code !== 'PGRST116') throw error; 
-        if (data?.data && Object.keys(data.data).length>0) { 
-          const d = data.data as any; 
+        const [blobRes, txRes] = await Promise.all([
+          supabase.from(CLOUD_TABLE).select('data, updated_at').eq('id', CLOUD_ID).single(),
+          supabase.from(TRANSACTIONS_TABLE).select('*').order('tx_date', { ascending: false }).limit(1000),
+        ]);
+        if (blobRes.error && blobRes.error.code !== 'PGRST116') throw blobRes.error;
+        if (txRes.error) {
+          console.warn('Error loading public.transactions:', txRes.error.message);
+          showNotice('error', `Could not read transactions table: ${txRes.error.message}`);
+        }
+
+        let nextLearned = learnedRef.current;
+        let mergedTx: Transaction[] = [];
+
+        if (blobRes.data?.data && Object.keys(blobRes.data.data).length>0) { 
+          const d = blobRes.data.data as any; 
           isApplyingRemote.current = true;
+          if (d.learned) {
+            nextLearned = d.learned;
+            learnedRef.current = d.learned;
+            setLearned(d.learned);
+          }
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions && d.transactions.length>0) setTransactions(d.transactions); 
+          if (d.transactions && Array.isArray(d.transactions)) mergedTx = d.transactions;
           if (d.categories) setCategories(d.categories); 
-          if (d.learned) setLearned(d.learned); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
           if ((d as any).lastImport) setLastImport((d as any).lastImport);
-          setLastSync(new Date(data.updated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
+          setLastSync(new Date(blobRes.data.updated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
           setTimeout(()=> { isApplyingRemote.current = false; }, 2000);
-        } 
+        }
+
+        if (txRes.data && Array.isArray(txRes.data)) {
+          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned));
+          mergedTx = mergeTransactionsList(mergedTx, dbMapped);
+        }
+
+        if (mergedTx.length > 0) {
+          setTransactions(mergedTx);
+        }
+
         setCloudStatus('synced'); 
         isInitialCloudLoad.current=false; 
       } catch(e){ console.error(e); setCloudStatus('error'); isInitialCloudLoad.current=false; } 
     }; 
     load(); 
-    const channel = supabase.channel('family-finance-live').on('postgres_changes', { event: '*', schema: 'public', table: CLOUD_TABLE, filter: `id=eq.${CLOUD_ID}` }, (payload:any)=> { 
-      try { 
-        const d = (payload.new as any)?.data; 
-        if (!d || isInitialCloudLoad.current) return; 
-        const remoteTime = new Date((payload.new as any).updated_at || 0).getTime(); 
-        if (remoteTime && remoteTime <= lastPushTime.current) return; 
-        isApplyingRemote.current = true; 
-        if (d.liquid) setLiquid(d.liquid); 
-        if (d.illiquid) setIlliquid(d.illiquid); 
-        if (d.bills) setBills(d.bills); 
-        if (d.transactions) setTransactions(d.transactions); 
-        if (d.categories) setCategories(d.categories); 
-        if (d.learned) setLearned(d.learned); 
-        if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
-        if ((d as any).lastImport) setLastImport((d as any).lastImport); 
-        setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
-        setCloudStatus('synced'); 
-        setTimeout(()=> { isApplyingRemote.current = false; }, 2000); 
-      } catch(e){ console.error('realtime error', e); } 
-    }).subscribe(); 
+
+    const channel = supabase.channel('family-finance-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: CLOUD_TABLE, filter: `id=eq.${CLOUD_ID}` }, (payload:any)=> { 
+        try { 
+          const d = (payload.new as any)?.data; 
+          if (!d || isInitialCloudLoad.current) return; 
+          const remoteTime = new Date((payload.new as any).updated_at || 0).getTime(); 
+          if (remoteTime && remoteTime <= lastPushTime.current) return; 
+          isApplyingRemote.current = true; 
+          if (d.liquid) setLiquid(d.liquid); 
+          if (d.illiquid) setIlliquid(d.illiquid); 
+          if (d.bills) setBills(d.bills); 
+          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev)); 
+          if (d.categories) setCategories(d.categories); 
+          if (d.learned) {
+            learnedRef.current = d.learned;
+            setLearned(d.learned);
+          } 
+          if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
+          if ((d as any).lastImport) setLastImport((d as any).lastImport); 
+          setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
+          setCloudStatus('synced'); 
+          setTimeout(()=> { isApplyingRemote.current = false; }, 2000); 
+        } catch(e){ console.error('realtime error', e); } 
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: TRANSACTIONS_TABLE }, (payload:any)=> {
+        try {
+          if (payload.eventType === 'DELETE' && payload.old) {
+            const removedId = String(payload.old.external_message_id || payload.old.id);
+            setTransactions(prev => prev.filter(t => t.id !== removedId));
+            return;
+          }
+          if (payload.new) {
+            const mapped = mapDbTransaction(payload.new, learnedRef.current);
+            setTransactions(prev => mergeTransactionsList(prev, [mapped]));
+            setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+          }
+        } catch(e){ console.error('transactions realtime error', e); }
+      })
+      .subscribe(); 
+
     return ()=> { supabase.removeChannel(channel); }; 
-  }, [authReady]);
+  }, [authReady, showNotice]);
+
   React.useEffect(()=> { 
     if (!authReady) return;
     if (isInitialCloudLoad.current) return; 
@@ -537,7 +631,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [liquid, illiquid, bills, transactions, categories, learned, netWorthHistory, lastImport]);
+  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, netWorthHistory, lastImport]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -677,23 +771,6 @@ export default function App(){
       return matchesSearch && matchesCat && matchesMonth;
     });
   }, [transactions, search, filterCat, filterMonth]);
-
-  const categoryBreakdown = React.useMemo(() => {
-    const map = new Map<string, number>();
-    filteredTransactions
-      .filter(t => t.amount < 0 && t.category !== 'Transfers' && t.category !== 'Income')
-      .forEach(t => {
-        map.set(t.category, (map.get(t.category) || 0) + Math.abs(t.amount));
-      });
-    const total = Array.from(map.values()).reduce((a, b) => a + b, 0);
-    const items = Array.from(map.entries())
-      .map(([name, value]) => {
-        const cat = categories.find(c => c.name === name);
-        return { name, value, color: cat?.color || '#94a3b8' };
-      })
-      .sort((a, b) => b.value - a.value);
-    return { items, total };
-  }, [filteredTransactions, categories]);
 
   const [overviewCat, setOverviewCat] = React.useState<string>('All');
   const [overviewDateMode, setOverviewDateMode] = React.useState<'synced' | 'last_month' | 'custom'>('synced');
@@ -1483,7 +1560,7 @@ export default function App(){
               <div className="px-5 py-4 border-b flex justify-between items-center gap-2 flex-wrap">
                 <div>
                   <h3 className="font-semibold text-[13px]">Bills Schedule — {new Date().toLocaleDateString('en-US',{month:'long', year:'numeric'})}</h3>
-                  <p className="text-[11px] text-slate-500">Highlighted rows are included in this month&apos;s due total; muted rows are scheduled for other months.</p>
+                  <p className="text-[11px] text-slate-500">Highlighted rows are included in this month's due total; muted rows are scheduled for other months.</p>
                 </div>
                 <div className="flex gap-2 flex-wrap">
                   <button
@@ -1653,6 +1730,14 @@ export default function App(){
                           <td className="px-3 py-2.5 font-medium max-w-[280px]">
                             <div className="flex items-center gap-1.5">
                               <span className="truncate" title={t.description}>{t.description}</span>
+                              {t.status === 'pending_tip' && (
+                                <span
+                                  title="Pending tip check from dining/POS alert"
+                                  className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-700 border border-amber-200"
+                                >
+                                  Tip Check
+                                </span>
+                              )}
                               {isLearnedMatch && (
                                 <span
                                   title="Category matched via learned merchant rule"
