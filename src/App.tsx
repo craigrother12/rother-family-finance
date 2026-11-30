@@ -16,6 +16,8 @@ type MonthlyRecord = { month: string; key?: string; income: number; expense: num
 type Category = { name: string; lastMonth: number; currentMonth: number; color: string };
 type Transaction = {
   id: string;
+  dbId?: string | number;
+  externalMessageId?: string;
   date: string;
   description: string;
   amount: number;
@@ -26,6 +28,7 @@ type Transaction = {
   status?: string;
   source?: string;
 };
+type TipOverride = { amount: number; status: string; updatedAt: number };
 type BannerNotice = { type: 'success' | 'error' | 'info'; message: string };
 type ConfirmDialogState = {
   title: string;
@@ -197,7 +200,22 @@ function getCleanCategory(description: string, rawCategory: string, amount: numb
   return { category: 'Other', fromLearned: false };
 }
 
-function mapDbTransaction(row: any, learnedMap: Record<string, string>): Transaction {
+function applyTipOverrideIfAny(tx: Transaction, tipMap: Record<string, TipOverride>): Transaction {
+  const keys = [tx.id, tx.externalMessageId, tx.dbId !== undefined ? String(tx.dbId) : ''].filter(Boolean) as string[];
+  for (const k of keys) {
+    const ov = tipMap[k];
+    if (ov) {
+      return {
+        ...tx,
+        amount: ov.amount,
+        status: ov.status || 'cleared',
+      };
+    }
+  }
+  return tx;
+}
+
+function mapDbTransaction(row: any, learnedMap: Record<string, string>, tipMap: Record<string, TipOverride> = {}): Transaction {
   const description = String(row.merchant || row.subject || 'TRANSACTION').toUpperCase().trim();
   const isDeposit = row.entry_type === 'deposit' || (row.entry_type !== 'expense' && Number(row.signed_amount) > 0);
   const rawAmt = row.signed_amount !== undefined && row.signed_amount !== null
@@ -207,8 +225,10 @@ function mapDbTransaction(row: any, learnedMap: Record<string, string>): Transac
   const signedAmount = isDeposit ? absAmt : -absAmt;
   const clean = getCleanCategory(description, '', signedAmount, learnedMap);
 
-  return {
+  const tx: Transaction = {
     id: String(row.external_message_id || row.id),
+    dbId: row.id,
+    externalMessageId: row.external_message_id ? String(row.external_message_id) : undefined,
     date: parseDateToISO(row.tx_date || row.email_received || row.created_at || ''),
     description,
     amount: signedAmount,
@@ -219,12 +239,26 @@ function mapDbTransaction(row: any, learnedMap: Record<string, string>): Transac
     status: row.status || 'cleared',
     source: row.source || '',
   };
+
+  return applyTipOverrideIfAny(tx, tipMap);
 }
 
-function mergeTransactionsList(existing: Transaction[], incoming: Transaction[]): Transaction[] {
+function mergeTransactionsList(existing: Transaction[], incoming: Transaction[], tipMap: Record<string, TipOverride> = {}): Transaction[] {
   const byId = new Map<string, Transaction>();
-  existing.forEach(t => byId.set(t.id, t));
-  incoming.forEach(t => byId.set(t.id, t));
+  existing.forEach(t => byId.set(t.id, applyTipOverrideIfAny(t, tipMap)));
+  incoming.forEach(t => {
+    const prev = byId.get(t.id);
+    const mergedItem: Transaction = {
+      ...prev,
+      ...t,
+      dbId: t.dbId ?? prev?.dbId,
+      externalMessageId: t.externalMessageId ?? prev?.externalMessageId,
+      // Prefer explicit 'cleared' status when either side has cleared a pending_tip
+      status: prev?.status === 'cleared' && t.status === 'pending_tip' ? 'cleared' : (t.status || prev?.status || 'cleared'),
+      amount: prev?.status === 'cleared' && t.status === 'pending_tip' ? prev.amount : t.amount,
+    };
+    byId.set(t.id, applyTipOverrideIfAny(mergedItem, tipMap));
+  });
   return Array.from(byId.values()).sort((a, b) => b.date.localeCompare(a.date));
 }
 
@@ -417,6 +451,15 @@ export default function App(){
   const [confirmStepTwo, setConfirmStepTwo] = React.useState(false);
   const [pendingRestore, setPendingRestore] = React.useState<any | null>(null);
 
+  const [tipOverrides, setTipOverrides] = React.useState<Record<string, TipOverride>>(() => {
+    try { return JSON.parse(localStorage.getItem('fam-tip-overrides') || '{}'); } catch { return {}; }
+  });
+  const tipOverridesRef = React.useRef<Record<string, TipOverride>>(tipOverrides);
+  React.useEffect(() => {
+    tipOverridesRef.current = tipOverrides;
+    localStorage.setItem('fam-tip-overrides', JSON.stringify(tipOverrides));
+  }, [tipOverrides]);
+
   const [tipEditTx, setTipEditTx] = React.useState<Transaction | null>(null);
   const [tipFinalInput, setTipFinalInput] = React.useState<string>('');
   const [tipAmountInput, setTipAmountInput] = React.useState<string>('');
@@ -435,7 +478,7 @@ export default function App(){
 
   const exportBackup = ()=> {
     try {
-      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, netWorthHistory, exportedAt: new Date().toISOString(), version: 3 };
+      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, tipOverrides, netWorthHistory, exportedAt: new Date().toISOString(), version: 3 };
       const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
       const url = URL.createObjectURL(blob);
       const a=document.createElement('a');
@@ -468,6 +511,10 @@ export default function App(){
     if (data.liquid) setLiquid(data.liquid);
     if (data.illiquid) setIlliquid(data.illiquid);
     if (data.bills) setBills(data.bills);
+    if (data.tipOverrides) {
+      tipOverridesRef.current = data.tipOverrides;
+      setTipOverrides(data.tipOverrides);
+    }
     if (data.transactions) setTransactions(data.transactions);
     if (data.categories) setCategories(data.categories);
     if (data.learned) setLearned(data.learned);
@@ -476,7 +523,14 @@ export default function App(){
     showNotice('success', `Restored ${data.transactions?.length || 0} transactions from backup.`);
   };
 
-  const [transactions, setTransactions] = React.useState<Transaction[]>(()=> { try{ const s=localStorage.getItem('fam-trans'); return s?JSON.parse(s):[]; } catch{ return []; } });
+  const [transactions, setTransactions] = React.useState<Transaction[]>(()=> {
+    try{
+      const s=localStorage.getItem('fam-trans');
+      const parsed = s ? JSON.parse(s) : [];
+      const tMap = JSON.parse(localStorage.getItem('fam-tip-overrides') || '{}');
+      return Array.isArray(parsed) ? parsed.map((t: Transaction) => applyTipOverrideIfAny(t, tMap)) : [];
+    } catch{ return []; }
+  });
   const [categories, setCategories] = React.useState<Category[]>(()=> { try{ const s=localStorage.getItem('fam-cats'); return s?JSON.parse(s):INITIAL_CATEGORIES; } catch{ return INITIAL_CATEGORIES; } });
   const [tab, setTab] = React.useState<'overview'|'accounts'|'bills'|'transactions'|'categories'>('overview');
   const [search, setSearch] = React.useState('');
@@ -539,6 +593,7 @@ export default function App(){
         }
 
         let nextLearned = learnedRef.current;
+        let nextTips = tipOverridesRef.current;
         let mergedTx: Transaction[] = [];
 
         if (blobRes.data?.data && Object.keys(blobRes.data.data).length>0) { 
@@ -549,10 +604,17 @@ export default function App(){
             learnedRef.current = d.learned;
             setLearned(d.learned);
           }
+          if (d.tipOverrides) {
+            nextTips = { ...d.tipOverrides, ...nextTips };
+            tipOverridesRef.current = nextTips;
+            setTipOverrides(nextTips);
+          }
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions && Array.isArray(d.transactions)) mergedTx = d.transactions;
+          if (d.transactions && Array.isArray(d.transactions)) {
+            mergedTx = d.transactions.map((t: Transaction) => applyTipOverrideIfAny(t, nextTips));
+          }
           if (d.categories) setCategories(d.categories); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
           setLastSync(new Date(blobRes.data.updated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
@@ -560,8 +622,8 @@ export default function App(){
         }
 
         if (txRes.data && Array.isArray(txRes.data)) {
-          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned));
-          mergedTx = mergeTransactionsList(mergedTx, dbMapped);
+          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned, nextTips));
+          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips);
         }
 
         if (mergedTx.length > 0) {
@@ -582,10 +644,16 @@ export default function App(){
           const remoteTime = new Date((payload.new as any).updated_at || 0).getTime(); 
           if (remoteTime && remoteTime <= lastPushTime.current) return; 
           isApplyingRemote.current = true; 
+          let nextTips = tipOverridesRef.current;
+          if (d.tipOverrides) {
+            nextTips = { ...d.tipOverrides, ...nextTips };
+            tipOverridesRef.current = nextTips;
+            setTipOverrides(nextTips);
+          }
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(d.illiquid); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev)); 
+          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips)); 
           if (d.categories) setCategories(d.categories); 
           if (d.learned) {
             learnedRef.current = d.learned;
@@ -605,8 +673,8 @@ export default function App(){
             return;
           }
           if (payload.new) {
-            const mapped = mapDbTransaction(payload.new, learnedRef.current);
-            setTransactions(prev => mergeTransactionsList(prev, [mapped]));
+            const mapped = mapDbTransaction(payload.new, learnedRef.current, tipOverridesRef.current);
+            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current));
             setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
           }
         } catch(e){ console.error('transactions realtime error', e); }
@@ -621,7 +689,7 @@ export default function App(){
     if (isInitialCloudLoad.current) return; 
     if (isApplyingRemote.current) return; 
     setCloudStatus('syncing'); 
-    const payload = { liquid, illiquid, bills, transactions, categories, learned, netWorthHistory }; 
+    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, netWorthHistory }; 
     const t = setTimeout(async ()=> { 
       try { 
         const now = Date.now(); 
@@ -633,7 +701,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, netWorthHistory]);
+  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, netWorthHistory]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -1040,6 +1108,8 @@ export default function App(){
     setCategories(INITIAL_CATEGORIES);
     setNetWorthHistory([]);
     setLearned({});
+    tipOverridesRef.current = {};
+    setTipOverrides({});
     setOnlyPendingTip(false);
     showNotice('info', 'All data cleared locally. Cloud sync will update in 2 seconds. Import a backup JSON anytime to restore.');
   };
@@ -1099,6 +1169,8 @@ export default function App(){
     const dup: Transaction = {
       ...t,
       id: `dup-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
+      dbId: undefined,
+      externalMessageId: undefined,
       date: defaultDate,
     };
     setTransactions(prev=> [dup, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
@@ -1162,29 +1234,75 @@ export default function App(){
     const finalSigned = tipEditTx.type === 'income' ? finalAbs : -finalAbs;
 
     setSavingTip(true);
-    setTransactions(prev =>
-      prev.map(x =>
-        x.id === tipEditTx.id
-          ? { ...x, amount: finalSigned, status: 'cleared' }
-          : x
-      )
+
+    // Record durable tip override across reloads & merges
+    const overrideEntry: TipOverride = {
+      amount: finalSigned,
+      status: 'cleared',
+      updatedAt: Date.now(),
+    };
+    const nextOverrides: Record<string, TipOverride> = {
+      ...tipOverridesRef.current,
+      [tipEditTx.id]: overrideEntry,
+    };
+    if (tipEditTx.externalMessageId) nextOverrides[tipEditTx.externalMessageId] = overrideEntry;
+    if (tipEditTx.dbId !== undefined) nextOverrides[String(tipEditTx.dbId)] = overrideEntry;
+
+    tipOverridesRef.current = nextOverrides;
+    setTipOverrides(nextOverrides);
+    localStorage.setItem('fam-tip-overrides', JSON.stringify(nextOverrides));
+
+    const updatedTransactions = transactions.map(x =>
+      x.id === tipEditTx.id
+        ? { ...x, amount: finalSigned, status: 'cleared' }
+        : x
     );
+    setTransactions(updatedTransactions);
+    localStorage.setItem('fam-trans', JSON.stringify(updatedTransactions));
+
     setHighlightedTxId(tipEditTx.id);
     setTimeout(() => setHighlightedTxId(null), 2500);
 
     try {
-      const { error } = await supabase
+      // Update public.transactions using whichever identifier matches cleanly
+      let updateQuery = supabase
         .from(TRANSACTIONS_TABLE)
         .update({
           amount: finalAbs,
           signed_amount: finalSigned,
           status: 'cleared',
-        })
-        .or(`external_message_id.eq.${tipEditTx.id},id.eq.${tipEditTx.id}`);
+        });
+
+      if (tipEditTx.externalMessageId) {
+        updateQuery = updateQuery.eq('external_message_id', tipEditTx.externalMessageId);
+      } else if (tipEditTx.dbId !== undefined) {
+        updateQuery = updateQuery.eq('id', tipEditTx.dbId);
+      } else {
+        updateQuery = updateQuery.eq('external_message_id', tipEditTx.id);
+      }
+
+      const { error } = await updateQuery.select();
+
+      // Immediately push updated state to CLOUD_TABLE so reloads/other devices have the confirmed amount
+      lastPushTime.current = Date.now();
+      await supabase.from(CLOUD_TABLE).upsert({
+        id: CLOUD_ID,
+        data: {
+          liquid,
+          illiquid,
+          bills,
+          transactions: updatedTransactions,
+          categories,
+          learned,
+          tipOverrides: nextOverrides,
+          netWorthHistory,
+        },
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'id' });
 
       if (error) {
         console.warn('Supabase tip update warning:', error.message);
-        showNotice('info', `Updated "${tipEditTx.description}" locally (${error.message}).`);
+        showNotice('info', `Saved "${tipEditTx.description}" at ${fmt(finalSigned)} (${error.message}).`);
       } else {
         showNotice('success', `Confirmed "${tipEditTx.description}" at ${fmt(finalSigned)} and marked cleared.`);
       }
