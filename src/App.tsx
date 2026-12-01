@@ -6,6 +6,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const CLOUD_TABLE = 'family_finance';
 const CLOUD_ID = 'rother_main';
 const TRANSACTIONS_TABLE = 'transactions';
+const MERCHANT_RULES_TABLE = 'merchant_rules';
 
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, PieChart, Pie, Cell, Legend } from 'recharts';
 import { Wallet, Home, Plus, Search, Cloud, CloudOff, RefreshCw, AlertTriangle, CheckCircle2, Info, Sparkles, X, ChevronDown, Upload, Download, LogOut } from 'lucide-react';
@@ -28,6 +29,8 @@ type Transaction = {
   manualCategory?: boolean;
   status?: string;
   source?: string;
+  deletedAt?: string | null;
+  categorySource?: string;
 };
 type TipOverride = { amount: number; status: string; updatedAt: number };
 type CategoryOverride = { category: string; type?: 'income' | 'expense'; updatedAt: number };
@@ -294,9 +297,9 @@ function mapDbTransaction(
   const fromLearned = !(typeof row.category === 'string' && row.category.trim()) && clean.fromLearned;
 
   const tx: Transaction = {
-    id: String(row.external_message_id || row.id),
+    id: String(row.external_message_id || row.client_key || row.id),
     dbId: row.id,
-    externalMessageId: row.external_message_id ? String(row.external_message_id) : undefined,
+    externalMessageId: row.external_message_id ? String(row.external_message_id) : (row.client_key ? String(row.client_key) : undefined),
     date: parseDateToISO(row.tx_date || row.email_received || row.created_at || ''),
     description,
     amount: signedAmount,
@@ -306,6 +309,8 @@ function mapDbTransaction(
     type: isDeposit ? 'income' : 'expense',
     status: row.status || 'cleared',
     source: row.source || '',
+    deletedAt: row.deleted_at || null,
+    categorySource: row.category_source || (row.category ? 'database' : clean.fromLearned ? 'rule' : 'automatic'),
   };
 
   return applyOverridesIfAny(tx, tipMap, categoryMap);
@@ -644,7 +649,7 @@ export default function App(){
     location.reload();
   };
 
-  const applyPendingRestore = () => {
+  const applyPendingRestore = async () => {
     if (!pendingRestore) return;
     const data = pendingRestore;
     if (data.liquid) setLiquid(data.liquid);
@@ -663,9 +668,34 @@ export default function App(){
       deletedTxKeysRef.current = new Set(nextDeleted);
       setDeletedTxKeys(nextDeleted);
     }
-    if (data.transactions) setTransactions(data.transactions);
+    if (data.transactions && Array.isArray(data.transactions)) {
+      try {
+        const rows = data.transactions.map((tx: Transaction) => ({
+          client_key: tx.externalMessageId || tx.id,
+          external_message_id: tx.externalMessageId || tx.id,
+          tx_date: tx.date, merchant: tx.description, subject: tx.description, amount: Math.abs(Number(tx.amount)||0), signed_amount: Number(tx.amount)||0,
+          entry_type: tx.type === 'income' ? 'deposit' : 'expense', category: tx.category,
+          category_source: tx.manualCategory ? 'manual' : tx.learnedRule ? 'rule' : 'automatic', account: tx.account,
+          status: tx.status || 'cleared', source: tx.source || 'backup', deleted_at: null, updated_at: new Date().toISOString(),
+        }));
+        const { data: savedRows, error } = await supabase.from(TRANSACTIONS_TABLE).upsert(rows, { onConflict: 'client_key' }).select('*');
+        if (error) throw error;
+        setTransactions((savedRows || []).map((row:any) => mapDbTransaction(row, learnedRef.current, {}, {})));
+      } catch (e:any) {
+        showNotice('error', `Backup transaction restore failed in Supabase: ${e?.message || e}`);
+        return;
+      }
+    }
     if (data.categories) setCategories(data.categories);
-    if (data.learned) setLearned(data.learned);
+    if (data.learned && typeof data.learned === 'object') {
+      const ruleRows = Object.entries(data.learned).filter(([,cat]) => !isNonLearnedCategory(String(cat))).map(([merchant_pattern, category]) => ({ merchant_pattern, category: String(category), updated_at: new Date().toISOString() }));
+      if (ruleRows.length) {
+        const { error } = await supabase.from(MERCHANT_RULES_TABLE).upsert(ruleRows, { onConflict: 'merchant_pattern' });
+        if (error) { showNotice('error', `Backup merchant-rule restore failed: ${error.message}`); return; }
+      }
+      learnedRef.current = Object.fromEntries(ruleRows.map(r => [r.merchant_pattern, r.category]));
+      setLearned(learnedRef.current);
+    }
     if (data.netWorthHistory) setNetWorthHistory(data.netWorthHistory);
     setPendingRestore(null);
     showNotice('success', `Restored ${data.transactions?.length || 0} transactions from backup.`);
@@ -744,17 +774,26 @@ export default function App(){
     const load = async ()=> { 
       try { 
         setCloudStatus('syncing'); 
-        const [blobRes, txRes] = await Promise.all([
+        const [blobRes, txRes, rulesRes] = await Promise.all([
           supabase.from(CLOUD_TABLE).select('data, updated_at').eq('id', CLOUD_ID).single(),
-          supabase.from(TRANSACTIONS_TABLE).select('*').order('tx_date', { ascending: false }).limit(1000),
+          supabase.from(TRANSACTIONS_TABLE).select('*').is('deleted_at', null).order('tx_date', { ascending: false }).limit(5000),
+          supabase.from(MERCHANT_RULES_TABLE).select('merchant_pattern, category').order('merchant_pattern'),
         ]);
         if (blobRes.error && blobRes.error.code !== 'PGRST116') throw blobRes.error;
+        if (rulesRes.error) console.warn('Error loading merchant rules:', rulesRes.error.message);
         if (txRes.error) {
           console.warn('Error loading public.transactions:', txRes.error.message);
           showNotice('error', `Could not read transactions table: ${txRes.error.message}`);
         }
 
         let nextLearned = learnedRef.current;
+        if (Array.isArray(rulesRes.data)) {
+          const dbRules: Record<string,string> = {};
+          rulesRes.data.forEach((r:any) => { if (r.merchant_pattern && r.category && !isNonLearnedCategory(r.category)) dbRules[String(r.merchant_pattern)] = String(r.category); });
+          nextLearned = dbRules;
+          learnedRef.current = dbRules;
+          setLearned(dbRules);
+        }
         let nextTips = tipOverridesRef.current;
         let nextCatOverrides = categoryOverridesRef.current;
         const nextDeleted = new Set<string>(deletedTxKeysRef.current);
@@ -763,43 +802,14 @@ export default function App(){
         if (blobRes.data?.data && Object.keys(blobRes.data.data).length>0) { 
           const d = blobRes.data.data as any; 
           isApplyingRemote.current = true;
-          if (Array.isArray(d.deletedTxKeys)) {
-            d.deletedTxKeys.forEach((k: any) => { if (k) nextDeleted.add(String(k)); });
-            const arr = Array.from(nextDeleted);
-            deletedTxKeysRef.current = nextDeleted;
-            setDeletedTxKeys(arr);
-            localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(arr));
-          }
-          if (d.learned) {
-            const sanitizedLearned: Record<string, string> = {};
-            for (const [k, v] of Object.entries(d.learned)) {
-              if (!isNonLearnedCategory(v as string)) sanitizedLearned[k] = v as string;
-            }
-            nextLearned = sanitizedLearned;
-            learnedRef.current = sanitizedLearned;
-            setLearned(sanitizedLearned);
-          }
-          if (d.tipOverrides) {
-            nextTips = { ...d.tipOverrides, ...nextTips };
-            tipOverridesRef.current = nextTips;
-            setTipOverrides(nextTips);
-          }
-          if (d.categoryOverrides) {
-            nextCatOverrides = { ...d.categoryOverrides, ...nextCatOverrides };
-            categoryOverridesRef.current = nextCatOverrides;
-            setCategoryOverrides(nextCatOverrides);
-          }
+          // Legacy deletedTxKeys are ignored; deleted_at is authoritative.
+          // Learned merchant rules now come from public.merchant_rules, not the legacy state blob.
+          // Legacy tipOverrides are ignored; transaction row amounts/status are authoritative.
+          // Legacy categoryOverrides are ignored; transaction row category is authoritative.
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions && Array.isArray(d.transactions)) {
-            mergedTx = d.transactions
-              .filter((t: Transaction) => !isTxDeleted(t, nextDeleted))
-              .map((t: Transaction) => {
-                const adjusted = applyOverridesIfAny(t, nextTips, nextCatOverrides);
-                return isNonLearnedCategory(adjusted.category) ? { ...adjusted, learnedRule: false } : adjusted;
-              });
-          }
+          // Transactions are authoritative in public.transactions; legacy blob transactions are ignored.
           if (d.categories) setCategories(d.categories); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
           setLastSync(new Date(blobRes.data.updated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
@@ -808,9 +818,9 @@ export default function App(){
 
         if (txRes.data && Array.isArray(txRes.data)) {
           const dbMapped = txRes.data
-            .map(row => mapDbTransaction(row, nextLearned, nextTips, nextCatOverrides))
-            .filter(t => !isTxDeleted(t, nextDeleted));
-          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips, nextCatOverrides, nextDeleted);
+            .map(row => mapDbTransaction(row, nextLearned, {}, {}))
+            .filter(t => !t.deletedAt);
+          mergedTx = mergeTransactionsList(mergedTx, dbMapped, {}, {}, new Set());
         }
 
         setTransactions(mergedTx);
@@ -832,36 +842,15 @@ export default function App(){
           let nextTips = tipOverridesRef.current;
           let nextCatOverrides = categoryOverridesRef.current;
           const nextDeleted = new Set<string>(deletedTxKeysRef.current);
-          if (Array.isArray(d.deletedTxKeys)) {
-            d.deletedTxKeys.forEach((k: any) => { if (k) nextDeleted.add(String(k)); });
-            const arr = Array.from(nextDeleted);
-            deletedTxKeysRef.current = nextDeleted;
-            setDeletedTxKeys(arr);
-            localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(arr));
-          }
-          if (d.tipOverrides) {
-            nextTips = { ...d.tipOverrides, ...nextTips };
-            tipOverridesRef.current = nextTips;
-            setTipOverrides(nextTips);
-          }
-          if (d.categoryOverrides) {
-            nextCatOverrides = { ...d.categoryOverrides, ...nextCatOverrides };
-            categoryOverridesRef.current = nextCatOverrides;
-            setCategoryOverrides(nextCatOverrides);
-          }
+          // Legacy deletedTxKeys are ignored; deleted_at is authoritative.
+          // Legacy tipOverrides are ignored; transaction row amounts/status are authoritative.
+          // Legacy categoryOverrides are ignored; transaction row category is authoritative.
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips, nextCatOverrides, nextDeleted)); 
+          // Ignore legacy blob transactions; public.transactions is authoritative. 
           if (d.categories) setCategories(d.categories); 
-          if (d.learned) {
-            const sanitizedLearned: Record<string, string> = {};
-            for (const [k, v] of Object.entries(d.learned)) {
-              if (!isNonLearnedCategory(v as string)) sanitizedLearned[k] = v as string;
-            }
-            learnedRef.current = sanitizedLearned;
-            setLearned(sanitizedLearned);
-          } 
+          // Ignore legacy blob learned rules; public.merchant_rules is authoritative. 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
           setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })); 
           setCloudStatus('synced'); 
@@ -871,20 +860,29 @@ export default function App(){
       .on('postgres_changes', { event: '*', schema: 'public', table: TRANSACTIONS_TABLE }, (payload:any)=> {
         try {
           if (payload.eventType === 'DELETE' && payload.old) {
-            const removedKeys = [
-              payload.old.external_message_id ? String(payload.old.external_message_id) : '',
-              payload.old.id !== undefined && payload.old.id !== null ? String(payload.old.id) : '',
-            ].filter(Boolean);
+            const removedKeys = [payload.old.external_message_id ? String(payload.old.external_message_id) : '', payload.old.id != null ? String(payload.old.id) : ''].filter(Boolean);
             setTransactions(prev => prev.filter(t => !getTxKeys(t).some(k => removedKeys.includes(k))));
             return;
           }
           if (payload.new) {
-            const mapped = mapDbTransaction(payload.new, learnedRef.current, tipOverridesRef.current, categoryOverridesRef.current);
-            if (isTxDeleted(mapped, deletedTxKeysRef.current)) return;
-            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current, categoryOverridesRef.current, deletedTxKeysRef.current));
+            const mapped = mapDbTransaction(payload.new, learnedRef.current, {}, {});
+            if (mapped.deletedAt) {
+              setTransactions(prev => prev.filter(t => !getTxKeys(t).some(k => getTxKeys(mapped).includes(k))));
+              return;
+            }
+            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current, categoryOverridesRef.current, new Set()));
             setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
           }
         } catch(e){ console.error('transactions realtime error', e); }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: MERCHANT_RULES_TABLE }, async () => {
+        const { data, error } = await supabase.from(MERCHANT_RULES_TABLE).select('merchant_pattern, category').order('merchant_pattern');
+        if (!error && Array.isArray(data)) {
+          const next: Record<string,string> = {};
+          data.forEach((r:any) => { if (r.merchant_pattern && r.category && !isNonLearnedCategory(r.category)) next[String(r.merchant_pattern)] = String(r.category); });
+          learnedRef.current = next;
+          setLearned(next);
+        }
       })
       .subscribe(); 
 
@@ -896,7 +894,7 @@ export default function App(){
     if (isInitialCloudLoad.current) return; 
     if (isApplyingRemote.current) return; 
     setCloudStatus('syncing'); 
-    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, categoryOverrides: categoryOverridesRef.current, deletedTxKeys: Array.from(deletedTxKeysRef.current), netWorthHistory }; 
+    const payload = { liquid, illiquid, bills, categories, netWorthHistory, schemaVersion: 6 }; 
     const t = setTimeout(async ()=> { 
       try { 
         const now = Date.now(); 
@@ -908,7 +906,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, categoryOverrides, deletedTxKeys, netWorthHistory]);
+  }, [authReady, liquid, illiquid, bills, categories, netWorthHistory]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -1280,7 +1278,9 @@ export default function App(){
               category: clean.category,
               learnedRule: clean.fromLearned,
               account,
-              type: amt >=0? 'income' as const : 'expense' as const
+              type: amt >=0? 'income' as const : 'expense' as const,
+              status: 'cleared',
+              source: 'csv'
             } as Transaction;
           }).filter((t:any)=> t && t.amount!==0) as Transaction[];
           resolve(parsed);
@@ -1295,17 +1295,49 @@ export default function App(){
     });
   };
 
-  const confirmCsvImport = () => {
+  const persistNewTransaction = React.useCallback(async (tx: Transaction): Promise<Transaction> => {
+    const externalId = tx.externalMessageId || tx.id;
+    const row = {
+      client_key: externalId,
+      external_message_id: externalId,
+      tx_date: tx.date,
+      merchant: tx.description,
+      subject: tx.description,
+      amount: Math.abs(tx.amount),
+      signed_amount: tx.amount,
+      entry_type: tx.type === 'income' ? 'deposit' : 'expense',
+      category: tx.category,
+      category_source: tx.manualCategory ? 'manual' : tx.learnedRule ? 'rule' : 'automatic',
+      account: tx.account,
+      status: tx.status || 'cleared',
+      source: tx.source || 'manual',
+      deleted_at: null,
+      updated_at: new Date().toISOString(),
+    };
+    const { data, error } = await supabase.from(TRANSACTIONS_TABLE).upsert(row, { onConflict: 'client_key' }).select('*').single();
+    if (error) throw error;
+    return mapDbTransaction(data, learnedRef.current, {}, {});
+  }, []);
+
+  const confirmCsvImport = async () => {
     if (!csvPreview) return;
     const existingKeys = new Set(transactions.map(t=> `${t.date}|${t.description}|${t.amount}`));
     const newOnes = csvPreview.filter(t=>!existingKeys.has(`${t.date}|${t.description}|${t.amount}`));
-    const merged = [...newOnes,...transactions].sort((a,b)=> b.date.localeCompare(a.date));
-    setTransactions(merged);
-    setCsvPreview(null);
-    showNotice('success', `Imported ${newOnes.length} new transactions (${csvPreview.length - newOnes.length} duplicates skipped).`);
+    try {
+      setCloudStatus('syncing');
+      const saved = await Promise.all(newOnes.map(t => persistNewTransaction({ ...t, source: 'csv' })));
+      setTransactions(prev => mergeTransactionsList(prev, saved, {}, {}, new Set()));
+      setCsvPreview(null);
+      setCloudStatus('synced');
+      setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+      showNotice('success', `Imported ${saved.length} new transactions to Supabase (${csvPreview.length - newOnes.length} duplicates skipped).`);
+    } catch (e:any) {
+      setCloudStatus('error');
+      showNotice('error', `CSV import failed before local commit: ${e?.message || e}`);
+    }
   };
 
-  const addManualTransaction = () => {
+  const addManualTransaction = async () => {
     if (!newTx.description.trim() || !newTx.amount) {
       setAddTxError('Please enter both a description and a non-zero amount.');
       return;
@@ -1329,15 +1361,13 @@ export default function App(){
       manualCategory: true,
       status: 'cleared',
     };
-    setCategoryOverrides(prev => {
-      const next = {
-        ...prev,
-        [tx.id]: { category: tx.category, type: tx.type, updatedAt: Date.now() },
-      };
-      categoryOverridesRef.current = next;
-      return next;
-    });
-    setTransactions(prev=> [tx, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
+    try {
+      const saved = await persistNewTransaction({ ...tx, source: 'manual' });
+      setTransactions(prev=> mergeTransactionsList(prev, [saved], {}, {}, new Set()));
+    } catch (e:any) {
+      showNotice('error', `Could not save manual transaction to Supabase: ${e?.message || e}`);
+      return;
+    }
     setShowAddTx(false);
     setNewTx({date: new Date().toISOString().slice(0,10), description:'', amount:'', category:'Other', type:'expense'});
     setHighlightedTxId(tx.id);
@@ -1345,7 +1375,7 @@ export default function App(){
     showNotice('success', `Added ${tx.description} (${fmt(tx.amount)}).`);
   };
 
-  const duplicateTransaction = (t: Transaction) => {
+  const duplicateTransaction = async (t: Transaction) => {
     const defaultDate =
       filterYear !== 'All' && filterMonthOnly !== 'All'
         ? `${filterYear}-${filterMonthOnly}-${String(new Date().getDate()).padStart(2, '0')}`
@@ -1357,134 +1387,47 @@ export default function App(){
       externalMessageId: undefined,
       date: defaultDate,
     };
-    if (dup.manualCategory) {
-      setCategoryOverrides(prev => {
-        const next = {
-          ...prev,
-          [dup.id]: { category: dup.category, type: dup.type, updatedAt: Date.now() },
-        };
-        categoryOverridesRef.current = next;
-        return next;
-      });
+    try {
+      const saved = await persistNewTransaction({ ...dup, source: 'manual', manualCategory: true });
+      setTransactions(prev=> mergeTransactionsList(prev, [saved], {}, {}, new Set()));
+    } catch (e:any) {
+      showNotice('error', `Could not duplicate transaction in Supabase: ${e?.message || e}`);
+      return;
     }
-    setTransactions(prev=> [dup, ...prev].sort((a,b)=> b.date.localeCompare(a.date)));
     setHighlightedTxId(dup.id);
     setTimeout(() => setHighlightedTxId(null), 2500);
     showNotice('success', `Duplicated "${t.description}" on ${defaultDate}.`);
   };
 
-  const deleteTransactionFromSupabase = async (t: Transaction): Promise<{ ok: boolean; message?: string }> => {
-    if (!authReady) {
-      return { ok: false, message: 'Not signed in to Supabase.' };
-    }
+  const softDeleteTransactionInSupabase = async (t: Transaction): Promise<{ ok: boolean; message?: string }> => {
+    if (!authReady) return { ok: false, message: 'Not signed in to Supabase.' };
     try {
-      let deletedCount = 0;
-
-      if (t.externalMessageId) {
-        const { data, error } = await supabase
-          .from(TRANSACTIONS_TABLE)
-          .delete()
-          .eq('external_message_id', t.externalMessageId)
-          .select('id');
-        if (error) return { ok: false, message: error.message };
-        deletedCount += Array.isArray(data) ? data.length : 0;
-      }
-
-      if (deletedCount === 0 && t.dbId !== undefined && t.dbId !== null) {
-        const { data, error } = await supabase
-          .from(TRANSACTIONS_TABLE)
-          .delete()
-          .eq('id', t.dbId)
-          .select('id');
-        if (error) return { ok: false, message: error.message };
-        deletedCount += Array.isArray(data) ? data.length : 0;
-      }
-
-      if (deletedCount === 0 && t.id) {
-        const { data, error } = await supabase
-          .from(TRANSACTIONS_TABLE)
-          .delete()
-          .eq('external_message_id', t.id)
-          .select('id');
-        if (error) return { ok: false, message: error.message };
-        deletedCount += Array.isArray(data) ? data.length : 0;
-      }
-
+      let q = supabase.from(TRANSACTIONS_TABLE).update({ deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+      if (t.dbId !== undefined && t.dbId !== null) q = q.eq('id', t.dbId);
+      else q = q.eq('external_message_id', t.externalMessageId || t.id);
+      const { data, error } = await q.select('id');
+      if (error) return { ok: false, message: error.message };
+      if (!data?.length) return { ok: false, message: 'No matching Supabase transaction row was found.' };
       return { ok: true };
-    } catch (e: any) {
-      return { ok: false, message: e?.message || String(e) };
-    }
+    } catch (e:any) { return { ok: false, message: e?.message || String(e) }; }
   };
 
   const requestDeleteTransaction = (t: Transaction) => {
     setConfirmStepTwo(false);
     setConfirmDialog({
       title: 'Delete Transaction?',
-      body: `Remove "${t.description}" (${fmt(t.amount)}) on ${t.date}? This will also delete it from Supabase.`,
+      body: `Remove "${t.description}" (${fmt(t.amount)}) on ${t.date}? It will be soft-deleted in Supabase and excluded from the app.`,
       confirmLabel: 'Delete Transaction',
       tone: 'danger',
       onConfirm: async () => {
         setConfirmDialog(null);
-
-        const keys = getTxKeys(t);
-        const nextDeletedSet = new Set<string>(deletedTxKeysRef.current);
-        keys.forEach(k => nextDeletedSet.add(k));
-        const nextDeletedArr = Array.from(nextDeletedSet);
-        deletedTxKeysRef.current = nextDeletedSet;
-        setDeletedTxKeys(nextDeletedArr);
-        localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(nextDeletedArr));
-
-        const nextTips = { ...tipOverridesRef.current };
-        keys.forEach(k => delete nextTips[k]);
-        tipOverridesRef.current = nextTips;
-        setTipOverrides(nextTips);
-        localStorage.setItem('fam-tip-overrides', JSON.stringify(nextTips));
-
-        const nextCats = { ...categoryOverridesRef.current };
-        keys.forEach(k => delete nextCats[k]);
-        categoryOverridesRef.current = nextCats;
-        setCategoryOverrides(nextCats);
-        localStorage.setItem('fam-category-overrides', JSON.stringify(nextCats));
-
-        const updatedTx = transactions.filter(x => x.id !== t.id && !isTxDeleted(x, nextDeletedSet));
-        setTransactions(updatedTx);
-        localStorage.setItem('fam-trans', JSON.stringify(updatedTx));
-
-        const dbResult = await deleteTransactionFromSupabase(t);
-
-        if (authReady) {
-          try {
-            lastPushTime.current = Date.now();
-            const { error: blobErr } = await supabase.from(CLOUD_TABLE).upsert({
-              id: CLOUD_ID,
-              data: {
-                liquid,
-                illiquid,
-                bills,
-                transactions: updatedTx,
-                categories,
-                learned,
-                tipOverrides: nextTips,
-                categoryOverrides: nextCats,
-                deletedTxKeys: nextDeletedArr,
-                netWorthHistory,
-              },
-              updated_at: new Date().toISOString(),
-            }, { onConflict: 'id' });
-            if (blobErr) throw blobErr;
-            setCloudStatus('synced');
-            setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
-          } catch (e) {
-            console.warn('Cloud state sync after delete failed:', e);
-            setCloudStatus('error');
-          }
-        }
-
+        const dbResult = await softDeleteTransactionInSupabase(t);
         if (!dbResult.ok) {
-          showNotice('error', `Removed locally, but Supabase delete failed: ${dbResult.message || 'unknown error'}.`);
-        } else {
-          showNotice('info', `Deleted "${t.description}" and removed it from Supabase.`);
+          showNotice('error', `Delete failed; transaction was kept: ${dbResult.message || 'unknown error'}.`);
+          return;
         }
+        setTransactions(prev => prev.filter(x => x.id !== t.id));
+        showNotice('info', `Deleted "${t.description}" (soft-deleted in Supabase).`);
       },
     });
   };
@@ -1564,6 +1507,7 @@ export default function App(){
           amount: finalAbs,
           signed_amount: finalSigned,
           status: 'cleared',
+          updated_at: new Date().toISOString(),
         });
 
       if (tipEditTx.externalMessageId) {
@@ -2297,7 +2241,7 @@ export default function App(){
                   <option value="2025">2025</option>
                   <option value="2024">2024</option>
                   <option value="2023">2023</option>
-                  {Array.from(new Set(transactions.map(t=> t.date.slice(0,4)))).filter(y=> !['2026','2025','2024','2023'].includes(y)).map(y=> <option key={y} value={y}>{y}</option>)}
+                  {Array.from(new Set<string>(transactions.map(t=> t.date.slice(0,4)))).filter(y=> !['2026','2025','2024','2023'].includes(y)).map(y=> <option key={y} value={y}>{y}</option>)}
                 </select>
                 <select value={filterMonthOnly} onChange={e=>setFilterMonthOnly(e.target.value)} disabled={filterYear==='All'} className="px-2.5 py-2 rounded-xl border text-xs bg-white disabled:opacity-50">
                   <option value="All">Whole Year</option>
@@ -2389,33 +2333,42 @@ export default function App(){
                           <td className="px-3 py-2.5 min-w-[160px]">
                             <select
                               value={t.category}
-                              onChange={e=> {
+                              onChange={async e=> {
                                 const newCat = e.target.value;
                                 const newType = newCat==='Income' ? 'income' as const : newCat==='Transfers' ? t.type : 'expense' as const;
                                 const skipLearn = isNonLearnedCategory(newCat);
-                                const catOverrideEntry: CategoryOverride = {
-                                  category: newCat,
-                                  type: newType,
-                                  updatedAt: Date.now(),
-                                };
-                                setCategoryOverrides(prev => {
-                                  const next = { ...prev };
-                                  getTxKeys(t).forEach(k => { next[k] = catOverrideEntry; });
-                                  categoryOverridesRef.current = next;
-                                  localStorage.setItem('fam-category-overrides', JSON.stringify(next));
-                                  return next;
-                                });
-                                setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, manualCategory:true, learnedRule:false}:x));
-                                if (!skipLearn) {
-                                  const key = t.description.toUpperCase().trim();
-                                  const baseKey = key.replace(/#\d+/g,'').replace(/\s+\d+$/g,'').trim().replace(/\s+/g,' ');
-                                  const baseKey2 = baseKey.replace(/#.*$/,'').trim();
-                                  setLearned(prev=> {
-                                    const next: Record<string, string> = {...prev, [key]: newCat};
-                                    if (baseKey && baseKey!==key) next[baseKey]=newCat;
-                                    if (baseKey2 && baseKey2!==key) next[baseKey2]=newCat;
-                                    return next;
+                                try {
+                                  let q = supabase.from(TRANSACTIONS_TABLE).update({
+                                    category: newCat,
+                                    category_source: 'manual',
+                                    entry_type: newType === 'income' ? 'deposit' : 'expense',
+                                    updated_at: new Date().toISOString(),
                                   });
+                                  if (t.dbId !== undefined && t.dbId !== null) q = q.eq('id', t.dbId);
+                                  else q = q.eq('external_message_id', t.externalMessageId || t.id);
+                                  const { error: txError } = await q;
+                                  if (txError) throw txError;
+
+                                  setTransactions(prev=> prev.map(x=> x.id===t.id?{...x, category:newCat, type:newType, manualCategory:true, learnedRule:false, categorySource:'manual'}:x));
+
+                                  if (!skipLearn) {
+                                    const key = t.description.toUpperCase().trim();
+                                    const baseKey = key.replace(/#\d+/g,'').replace(/\s+\d+$/g,'').trim().replace(/\s+/g,' ');
+                                    const baseKey2 = baseKey.replace(/#.*$/,'').trim();
+                                    const patterns = Array.from(new Set([key, baseKey, baseKey2].filter(Boolean)));
+                                    const { error: ruleError } = await supabase.from(MERCHANT_RULES_TABLE).upsert(
+                                      patterns.map(merchant_pattern => ({ merchant_pattern, category: newCat, updated_at: new Date().toISOString() })),
+                                      { onConflict: 'merchant_pattern' }
+                                    );
+                                    if (ruleError) throw ruleError;
+                                    const next = { ...learnedRef.current };
+                                    patterns.forEach(pattern => { next[pattern] = newCat; });
+                                    learnedRef.current = next;
+                                    setLearned(next);
+                                  }
+                                } catch (err:any) {
+                                  showNotice('error', `Category update failed in Supabase: ${err?.message || err}`);
+                                  return;
                                 }
                                 setHighlightedTxId(t.id);
                                 setTimeout(() => setHighlightedTxId(null), 2000);
@@ -2497,3 +2450,4 @@ export default function App(){
     </PasswordGate>
   );
 }
+
