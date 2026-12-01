@@ -133,6 +133,13 @@ function getTxKeys(tx: { id?: string; externalMessageId?: string; dbId?: string 
   ].filter(Boolean);
 }
 
+function isTxDeleted(
+  tx: { id?: string; externalMessageId?: string; dbId?: string | number },
+  deletedSet: Set<string>
+): boolean {
+  return getTxKeys(tx).some(k => deletedSet.has(k));
+}
+
 function splitCsvRow(row: string): string[] {
   const result: string[] = []; let cur=''; let inQuotes=false;
   for (let i=0;i<row.length;i++){ const c=row[i]; if(c==='"'){ if(inQuotes && row[i+1]==='"'){cur+='"'; i++;} else inQuotes=!inQuotes; } else if(c===',' &&!inQuotes){ result.push(cur.trim()); cur=''; } else { cur+=c; } }
@@ -308,29 +315,34 @@ function mergeTransactionsList(
   existing: Transaction[],
   incoming: Transaction[],
   tipMap: Record<string, TipOverride> = {},
-  categoryMap: Record<string, CategoryOverride> = {}
+  categoryMap: Record<string, CategoryOverride> = {},
+  deletedSet: Set<string> = new Set()
 ): Transaction[] {
   const byId = new Map<string, Transaction>();
-  existing.forEach(t => byId.set(t.id, applyOverridesIfAny(t, tipMap, categoryMap)));
-  incoming.forEach(t => {
-    const prev = byId.get(t.id);
-    const hasManualCategory = Boolean(prev?.manualCategory) || getTxKeys(t).some(k => Boolean(categoryMap[k]));
-    const mergedItem: Transaction = {
-      ...prev,
-      ...t,
-      dbId: t.dbId ?? prev?.dbId,
-      externalMessageId: t.externalMessageId ?? prev?.externalMessageId,
-      category: hasManualCategory && prev?.category ? prev.category : t.category,
-      type: hasManualCategory && prev?.type ? prev.type : t.type,
-      manualCategory: hasManualCategory,
-      learnedRule: hasManualCategory || isNonLearnedCategory(hasManualCategory && prev?.category ? prev.category : t.category)
-        ? false
-        : (t.learnedRule ?? prev?.learnedRule),
-      status: prev?.status === 'cleared' && t.status === 'pending_tip' ? 'cleared' : (t.status || prev?.status || 'cleared'),
-      amount: prev?.status === 'cleared' && t.status === 'pending_tip' ? prev.amount : t.amount,
-    };
-    byId.set(t.id, applyOverridesIfAny(mergedItem, tipMap, categoryMap));
-  });
+  existing
+    .filter(t => !isTxDeleted(t, deletedSet))
+    .forEach(t => byId.set(t.id, applyOverridesIfAny(t, tipMap, categoryMap)));
+  incoming
+    .filter(t => !isTxDeleted(t, deletedSet))
+    .forEach(t => {
+      const prev = byId.get(t.id);
+      const hasManualCategory = Boolean(prev?.manualCategory) || getTxKeys(t).some(k => Boolean(categoryMap[k]));
+      const mergedItem: Transaction = {
+        ...prev,
+        ...t,
+        dbId: t.dbId ?? prev?.dbId,
+        externalMessageId: t.externalMessageId ?? prev?.externalMessageId,
+        category: hasManualCategory && prev?.category ? prev.category : t.category,
+        type: hasManualCategory && prev?.type ? prev.type : t.type,
+        manualCategory: hasManualCategory,
+        learnedRule: hasManualCategory || isNonLearnedCategory(hasManualCategory && prev?.category ? prev.category : t.category)
+          ? false
+          : (t.learnedRule ?? prev?.learnedRule),
+        status: prev?.status === 'cleared' && t.status === 'pending_tip' ? 'cleared' : (t.status || prev?.status || 'cleared'),
+        amount: prev?.status === 'cleared' && t.status === 'pending_tip' ? prev.amount : t.amount,
+      };
+      byId.set(t.id, applyOverridesIfAny(mergedItem, tipMap, categoryMap));
+    });
   return Array.from(byId.values()).sort((a, b) => b.date.localeCompare(a.date));
 }
 
@@ -518,6 +530,21 @@ export default function App(){
   const isApplyingRemote = React.useRef(false);
   const lastPushTime = React.useRef(0);
 
+  const [deletedTxKeys, setDeletedTxKeys] = React.useState<string[]>(() => {
+    try {
+      const s = localStorage.getItem('fam-deleted-tx-keys');
+      const parsed = s ? JSON.parse(s) : [];
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  });
+  const deletedTxKeysRef = React.useRef<Set<string>>(new Set(deletedTxKeys));
+  React.useEffect(() => {
+    deletedTxKeysRef.current = new Set(deletedTxKeys);
+    localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(deletedTxKeys));
+  }, [deletedTxKeys]);
+
   const [menuOpen, setMenuOpen] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -581,7 +608,7 @@ export default function App(){
 
   const exportBackup = ()=> {
     try {
-      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, tipOverrides, categoryOverrides, netWorthHistory, exportedAt: new Date().toISOString(), version: 4 };
+      const data = { liquid, illiquid, bills, monthly, transactions, categories, learned, tipOverrides, categoryOverrides, deletedTxKeys, netWorthHistory, exportedAt: new Date().toISOString(), version: 5 };
       const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
       const url = URL.createObjectURL(blob);
       const a=document.createElement('a');
@@ -631,6 +658,11 @@ export default function App(){
       categoryOverridesRef.current = data.categoryOverrides;
       setCategoryOverrides(data.categoryOverrides);
     }
+    if (Array.isArray(data.deletedTxKeys)) {
+      const nextDeleted = data.deletedTxKeys.map(String);
+      deletedTxKeysRef.current = new Set(nextDeleted);
+      setDeletedTxKeys(nextDeleted);
+    }
     if (data.transactions) setTransactions(data.transactions);
     if (data.categories) setCategories(data.categories);
     if (data.learned) setLearned(data.learned);
@@ -645,7 +677,13 @@ export default function App(){
       const parsed = s ? JSON.parse(s) : [];
       const tMap = JSON.parse(localStorage.getItem('fam-tip-overrides') || '{}');
       const cMap = JSON.parse(localStorage.getItem('fam-category-overrides') || '{}');
-      return Array.isArray(parsed) ? parsed.map((t: Transaction) => applyOverridesIfAny(t, tMap, cMap)) : [];
+      const dList = JSON.parse(localStorage.getItem('fam-deleted-tx-keys') || '[]');
+      const dSet = new Set<string>(Array.isArray(dList) ? dList.map(String) : []);
+      return Array.isArray(parsed)
+        ? parsed
+            .filter((t: Transaction) => !isTxDeleted(t, dSet))
+            .map((t: Transaction) => applyOverridesIfAny(t, tMap, cMap))
+        : [];
     } catch{ return []; }
   });
   const [categories, setCategories] = React.useState<Category[]>(()=> { try{ const s=localStorage.getItem('fam-cats'); return s?JSON.parse(s):INITIAL_CATEGORIES; } catch{ return INITIAL_CATEGORIES; } });
@@ -719,11 +757,19 @@ export default function App(){
         let nextLearned = learnedRef.current;
         let nextTips = tipOverridesRef.current;
         let nextCatOverrides = categoryOverridesRef.current;
+        const nextDeleted = new Set<string>(deletedTxKeysRef.current);
         let mergedTx: Transaction[] = [];
 
         if (blobRes.data?.data && Object.keys(blobRes.data.data).length>0) { 
           const d = blobRes.data.data as any; 
           isApplyingRemote.current = true;
+          if (Array.isArray(d.deletedTxKeys)) {
+            d.deletedTxKeys.forEach((k: any) => { if (k) nextDeleted.add(String(k)); });
+            const arr = Array.from(nextDeleted);
+            deletedTxKeysRef.current = nextDeleted;
+            setDeletedTxKeys(arr);
+            localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(arr));
+          }
           if (d.learned) {
             const sanitizedLearned: Record<string, string> = {};
             for (const [k, v] of Object.entries(d.learned)) {
@@ -747,10 +793,12 @@ export default function App(){
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
           if (d.transactions && Array.isArray(d.transactions)) {
-            mergedTx = d.transactions.map((t: Transaction) => {
-              const adjusted = applyOverridesIfAny(t, nextTips, nextCatOverrides);
-              return isNonLearnedCategory(adjusted.category) ? { ...adjusted, learnedRule: false } : adjusted;
-            });
+            mergedTx = d.transactions
+              .filter((t: Transaction) => !isTxDeleted(t, nextDeleted))
+              .map((t: Transaction) => {
+                const adjusted = applyOverridesIfAny(t, nextTips, nextCatOverrides);
+                return isNonLearnedCategory(adjusted.category) ? { ...adjusted, learnedRule: false } : adjusted;
+              });
           }
           if (d.categories) setCategories(d.categories); 
           if (d.netWorthHistory) setNetWorthHistory(d.netWorthHistory);
@@ -759,13 +807,13 @@ export default function App(){
         }
 
         if (txRes.data && Array.isArray(txRes.data)) {
-          const dbMapped = txRes.data.map(row => mapDbTransaction(row, nextLearned, nextTips, nextCatOverrides));
-          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips, nextCatOverrides);
+          const dbMapped = txRes.data
+            .map(row => mapDbTransaction(row, nextLearned, nextTips, nextCatOverrides))
+            .filter(t => !isTxDeleted(t, nextDeleted));
+          mergedTx = mergeTransactionsList(mergedTx, dbMapped, nextTips, nextCatOverrides, nextDeleted);
         }
 
-        if (mergedTx.length > 0) {
-          setTransactions(mergedTx);
-        }
+        setTransactions(mergedTx);
 
         setCloudStatus('synced'); 
         isInitialCloudLoad.current=false; 
@@ -783,6 +831,14 @@ export default function App(){
           isApplyingRemote.current = true; 
           let nextTips = tipOverridesRef.current;
           let nextCatOverrides = categoryOverridesRef.current;
+          const nextDeleted = new Set<string>(deletedTxKeysRef.current);
+          if (Array.isArray(d.deletedTxKeys)) {
+            d.deletedTxKeys.forEach((k: any) => { if (k) nextDeleted.add(String(k)); });
+            const arr = Array.from(nextDeleted);
+            deletedTxKeysRef.current = nextDeleted;
+            setDeletedTxKeys(arr);
+            localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(arr));
+          }
           if (d.tipOverrides) {
             nextTips = { ...d.tipOverrides, ...nextTips };
             tipOverridesRef.current = nextTips;
@@ -796,7 +852,7 @@ export default function App(){
           if (d.liquid) setLiquid(d.liquid); 
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
-          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips, nextCatOverrides)); 
+          if (d.transactions) setTransactions(prev => mergeTransactionsList(d.transactions, prev, nextTips, nextCatOverrides, nextDeleted)); 
           if (d.categories) setCategories(d.categories); 
           if (d.learned) {
             const sanitizedLearned: Record<string, string> = {};
@@ -815,13 +871,17 @@ export default function App(){
       .on('postgres_changes', { event: '*', schema: 'public', table: TRANSACTIONS_TABLE }, (payload:any)=> {
         try {
           if (payload.eventType === 'DELETE' && payload.old) {
-            const removedId = String(payload.old.external_message_id || payload.old.id);
-            setTransactions(prev => prev.filter(t => t.id !== removedId));
+            const removedKeys = [
+              payload.old.external_message_id ? String(payload.old.external_message_id) : '',
+              payload.old.id !== undefined && payload.old.id !== null ? String(payload.old.id) : '',
+            ].filter(Boolean);
+            setTransactions(prev => prev.filter(t => !getTxKeys(t).some(k => removedKeys.includes(k))));
             return;
           }
           if (payload.new) {
             const mapped = mapDbTransaction(payload.new, learnedRef.current, tipOverridesRef.current, categoryOverridesRef.current);
-            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current, categoryOverridesRef.current));
+            if (isTxDeleted(mapped, deletedTxKeysRef.current)) return;
+            setTransactions(prev => mergeTransactionsList(prev, [mapped], tipOverridesRef.current, categoryOverridesRef.current, deletedTxKeysRef.current));
             setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
           }
         } catch(e){ console.error('transactions realtime error', e); }
@@ -836,7 +896,7 @@ export default function App(){
     if (isInitialCloudLoad.current) return; 
     if (isApplyingRemote.current) return; 
     setCloudStatus('syncing'); 
-    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, categoryOverrides: categoryOverridesRef.current, netWorthHistory }; 
+    const payload = { liquid, illiquid, bills, transactions, categories, learned, tipOverrides: tipOverridesRef.current, categoryOverrides: categoryOverridesRef.current, deletedTxKeys: Array.from(deletedTxKeysRef.current), netWorthHistory }; 
     const t = setTimeout(async ()=> { 
       try { 
         const now = Date.now(); 
@@ -848,7 +908,7 @@ export default function App(){
       } catch(e){ console.error(e); setCloudStatus('error'); } 
     }, 2000); 
     return ()=> clearTimeout(t); 
-  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, categoryOverrides, netWorthHistory]);
+  }, [authReady, liquid, illiquid, bills, transactions, categories, learned, tipOverrides, categoryOverrides, deletedTxKeys, netWorthHistory]);
 
   React.useEffect(()=>{ localStorage.setItem('fam-liquid', JSON.stringify(liquid)); }, [liquid]);
   React.useEffect(()=>{ localStorage.setItem('fam-illiquid', JSON.stringify(illiquid)); }, [illiquid]);
@@ -1313,17 +1373,118 @@ export default function App(){
     showNotice('success', `Duplicated "${t.description}" on ${defaultDate}.`);
   };
 
+  const deleteTransactionFromSupabase = async (t: Transaction): Promise<{ ok: boolean; message?: string }> => {
+    if (!authReady) {
+      return { ok: false, message: 'Not signed in to Supabase.' };
+    }
+    try {
+      let deletedCount = 0;
+
+      if (t.externalMessageId) {
+        const { data, error } = await supabase
+          .from(TRANSACTIONS_TABLE)
+          .delete()
+          .eq('external_message_id', t.externalMessageId)
+          .select('id');
+        if (error) return { ok: false, message: error.message };
+        deletedCount += Array.isArray(data) ? data.length : 0;
+      }
+
+      if (deletedCount === 0 && t.dbId !== undefined && t.dbId !== null) {
+        const { data, error } = await supabase
+          .from(TRANSACTIONS_TABLE)
+          .delete()
+          .eq('id', t.dbId)
+          .select('id');
+        if (error) return { ok: false, message: error.message };
+        deletedCount += Array.isArray(data) ? data.length : 0;
+      }
+
+      if (deletedCount === 0 && t.id) {
+        const { data, error } = await supabase
+          .from(TRANSACTIONS_TABLE)
+          .delete()
+          .eq('external_message_id', t.id)
+          .select('id');
+        if (error) return { ok: false, message: error.message };
+        deletedCount += Array.isArray(data) ? data.length : 0;
+      }
+
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, message: e?.message || String(e) };
+    }
+  };
+
   const requestDeleteTransaction = (t: Transaction) => {
     setConfirmStepTwo(false);
     setConfirmDialog({
       title: 'Delete Transaction?',
-      body: `Remove "${t.description}" (${fmt(t.amount)}) on ${t.date}?`,
+      body: `Remove "${t.description}" (${fmt(t.amount)}) on ${t.date}? This will also delete it from Supabase.`,
       confirmLabel: 'Delete Transaction',
       tone: 'danger',
-      onConfirm: () => {
-        setTransactions(prev => prev.filter(x => x.id !== t.id));
+      onConfirm: async () => {
         setConfirmDialog(null);
-        showNotice('info', `Deleted "${t.description}".`);
+
+        const keys = getTxKeys(t);
+        const nextDeletedSet = new Set<string>(deletedTxKeysRef.current);
+        keys.forEach(k => nextDeletedSet.add(k));
+        const nextDeletedArr = Array.from(nextDeletedSet);
+        deletedTxKeysRef.current = nextDeletedSet;
+        setDeletedTxKeys(nextDeletedArr);
+        localStorage.setItem('fam-deleted-tx-keys', JSON.stringify(nextDeletedArr));
+
+        const nextTips = { ...tipOverridesRef.current };
+        keys.forEach(k => delete nextTips[k]);
+        tipOverridesRef.current = nextTips;
+        setTipOverrides(nextTips);
+        localStorage.setItem('fam-tip-overrides', JSON.stringify(nextTips));
+
+        const nextCats = { ...categoryOverridesRef.current };
+        keys.forEach(k => delete nextCats[k]);
+        categoryOverridesRef.current = nextCats;
+        setCategoryOverrides(nextCats);
+        localStorage.setItem('fam-category-overrides', JSON.stringify(nextCats));
+
+        const updatedTx = transactions.filter(x => x.id !== t.id && !isTxDeleted(x, nextDeletedSet));
+        setTransactions(updatedTx);
+        localStorage.setItem('fam-trans', JSON.stringify(updatedTx));
+
+        const dbResult = await deleteTransactionFromSupabase(t);
+
+        if (authReady) {
+          try {
+            lastPushTime.current = Date.now();
+            const { error: blobErr } = await supabase.from(CLOUD_TABLE).upsert({
+              id: CLOUD_ID,
+              data: {
+                liquid,
+                illiquid,
+                bills,
+                transactions: updatedTx,
+                categories,
+                learned,
+                tipOverrides: nextTips,
+                categoryOverrides: nextCats,
+                deletedTxKeys: nextDeletedArr,
+                netWorthHistory,
+              },
+              updated_at: new Date().toISOString(),
+            }, { onConflict: 'id' });
+            if (blobErr) throw blobErr;
+            setCloudStatus('synced');
+            setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+          } catch (e) {
+            console.warn('Cloud state sync after delete failed:', e);
+            setCloudStatus('error');
+          }
+        }
+
+        if (!dbResult.ok) {
+          showNotice('error', `Removed locally, but Supabase delete failed: ${dbResult.message || 'unknown error'}.`);
+        } else {
+          showNotice('info', `Deleted "${t.description}" and removed it from Supabase.`);
+        }
       },
     });
   };
@@ -1427,6 +1588,7 @@ export default function App(){
           learned,
           tipOverrides: nextOverrides,
           categoryOverrides: categoryOverridesRef.current,
+          deletedTxKeys: Array.from(deletedTxKeysRef.current),
           netWorthHistory,
         },
         updated_at: new Date().toISOString(),
