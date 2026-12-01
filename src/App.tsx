@@ -8,6 +8,35 @@ const CLOUD_ID = 'rother_main';
 const TRANSACTIONS_TABLE = 'transactions';
 const MERCHANT_RULES_TABLE = 'merchant_rules';
 
+// Supabase projects commonly cap a single API response at 1,000 rows even when
+// .limit() requests more. Page through the full active ledger so older months
+// are never silently omitted from cash-flow/category calculations.
+async function loadAllActiveTransactions() {
+  const pageSize = 1000;
+  let from = 0;
+  const allRows: any[] = [];
+
+  while (true) {
+    const { data, error } = await supabase
+      .from(TRANSACTIONS_TABLE)
+      .select('*')
+      .is('deleted_at', null)
+      .order('tx_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .range(from, from + pageSize - 1);
+
+    if (error) return { data: null, error };
+
+    const rows = Array.isArray(data) ? data : [];
+    allRows.push(...rows);
+
+    if (rows.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return { data: allRows, error: null };
+}
+
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, PieChart, Pie, Cell, Legend } from 'recharts';
 import { Wallet, Home, Plus, Search, Cloud, CloudOff, RefreshCw, AlertTriangle, CheckCircle2, Info, Sparkles, X, ChevronDown, Upload, Download, LogOut } from 'lucide-react';
 
@@ -776,7 +805,7 @@ export default function App(){
         setCloudStatus('syncing'); 
         const [blobRes, txRes, rulesRes] = await Promise.all([
           supabase.from(CLOUD_TABLE).select('data, updated_at').eq('id', CLOUD_ID).single(),
-          supabase.from(TRANSACTIONS_TABLE).select('*').is('deleted_at', null).order('tx_date', { ascending: false }).limit(5000),
+          loadAllActiveTransactions(),
           supabase.from(MERCHANT_RULES_TABLE).select('merchant_pattern, category').order('merchant_pattern'),
         ]);
         if (blobRes.error && blobRes.error.code !== 'PGRST116') throw blobRes.error;
@@ -2450,4 +2479,5 @@ export default function App(){
     </PasswordGate>
   );
 }
+
 
