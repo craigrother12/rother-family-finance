@@ -1247,56 +1247,61 @@ export default function App(){
     const daysInMonth = new Date(refYear, refMonthIdx + 1, 0).getDate();
     const isCurrentCalendarMonth = refYear === now.getFullYear() && refMonthIdx === now.getMonth();
     const elapsedDays = isCurrentCalendarMonth ? Math.max(1, Math.min(now.getDate(), daysInMonth)) : daysInMonth;
-    const paceMultiplier = daysInMonth / elapsedDays;
 
     const priorMonthDate = new Date(refYear, refMonthIdx - 1, 1);
     const priorMonthKey = `${priorMonthDate.getFullYear()}-${String(priorMonthDate.getMonth() + 1).padStart(2, '0')}`;
     const priorMonthLabel = priorMonthDate.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
 
-    const sixMonthKeys = new Set<string>();
-    for (let i = 1; i <= 6; i++) {
-      const mDate = new Date(refYear, refMonthIdx - i, 1);
-      sixMonthKeys.add(`${mDate.getFullYear()}-${String(mDate.getMonth() + 1).padStart(2, '0')}`);
-    }
+    const historicalMonths = Array.from({ length: 6 }, (_, idx) => {
+      const d = new Date(refYear, refMonthIdx - (idx + 1), 1);
+      return {
+        key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`,
+        days: new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(),
+      };
+    });
 
     const baseExpenses = transactions.filter(
       t => t.amount < 0 && t.category !== 'Transfers' && t.category !== 'Income'
     );
-
+    const categoryExpenses = baseExpenses.filter(t => overviewCat === 'All' || t.category === overviewCat);
     const currentSpend = overviewDisplayedBreakdown.total;
-    const onPaceSpend = currentSpend * paceMultiplier;
-    const paceNote = isCurrentCalendarMonth
-      ? `Day ${elapsedDays} of ${daysInMonth} (${paceMultiplier.toFixed(2)}x pace)`
-      : `Full ${daysInMonth}-day month`;
 
-    const lastMonthSpend = baseExpenses
-      .filter(t => t.date.startsWith(priorMonthKey) && (overviewCat === 'All' || t.category === overviewCat))
+    const lastMonthSpend = categoryExpenses
+      .filter(t => t.date.startsWith(priorMonthKey))
       .reduce((sum, t) => sum + Math.abs(t.amount), 0);
 
-    const sixMonthTotal = baseExpenses
-      .filter(t => sixMonthKeys.has(t.date.slice(0, 7)) && (overviewCat === 'All' || t.category === overviewCat))
-      .reduce((sum, t) => sum + Math.abs(t.amount), 0);
-    const sixMonthAvg = sixMonthTotal / 6;
+    // Forecast = current actual + average historical spend still remaining
+    // after today's equivalent day in each of the prior six completed months.
+    const historicalStats = historicalMonths.map(({ key, days }) => {
+      const comparableDay = Math.min(elapsedDays, days);
+      let total = 0;
+      let throughComparableDay = 0;
+      categoryExpenses.forEach(t => {
+        if (!t.date.startsWith(key)) return;
+        const amount = Math.abs(t.amount);
+        total += amount;
+        const day = parseInt(t.date.slice(8, 10), 10);
+        if (!isNaN(day) && day <= comparableDay) throughComparableDay += amount;
+      });
+      return { total, remaining: Math.max(0, total - throughComparableDay) };
+    });
 
-    const vsLastMonthDiff = onPaceSpend - lastMonthSpend;
-    const vsLastMonthPct = lastMonthSpend > 0 ? ((onPaceSpend - lastMonthSpend) / lastMonthSpend) * 100 : null;
-    const vsSixMonthDiff = onPaceSpend - sixMonthAvg;
-    const vsSixMonthPct = sixMonthAvg > 0 ? ((onPaceSpend - sixMonthAvg) / sixMonthAvg) * 100 : null;
+    const sixMonthAvg = historicalStats.reduce((sum, m) => sum + m.total, 0) / historicalStats.length;
+    const avgHistoricalRemaining = historicalStats.reduce((sum, m) => sum + m.remaining, 0) / historicalStats.length;
+    const forecastSpend = isCurrentCalendarMonth ? currentSpend + avgHistoricalRemaining : currentSpend;
+    const forecastNote = isCurrentCalendarMonth
+      ? `Day ${elapsedDays} of ${daysInMonth} • actual + avg remaining spend from prior 6 months`
+      : `Completed period • forecast equals actual`;
+
+    const vsLastMonthDiff = forecastSpend - lastMonthSpend;
+    const vsLastMonthPct = lastMonthSpend > 0 ? (vsLastMonthDiff / lastMonthSpend) * 100 : null;
+    const vsSixMonthDiff = forecastSpend - sixMonthAvg;
+    const vsSixMonthPct = sixMonthAvg > 0 ? (vsSixMonthDiff / sixMonthAvg) * 100 : null;
 
     return {
-      currentSpend,
-      onPaceSpend,
-      paceNote,
-      elapsedDays,
-      daysInMonth,
-      isCurrentCalendarMonth,
-      lastMonthSpend,
-      priorMonthLabel,
-      sixMonthAvg,
-      vsLastMonthDiff,
-      vsLastMonthPct,
-      vsSixMonthDiff,
-      vsSixMonthPct,
+      currentSpend, forecastSpend, forecastNote, elapsedDays, daysInMonth,
+      isCurrentCalendarMonth, lastMonthSpend, priorMonthLabel, sixMonthAvg,
+      avgHistoricalRemaining, vsLastMonthDiff, vsLastMonthPct, vsSixMonthDiff, vsSixMonthPct,
     };
   }, [transactions, overviewPeriodInfo, overviewDisplayedBreakdown.total, overviewCat]);
 
@@ -2063,11 +2068,11 @@ export default function App(){
                   </div>
                 </div>
 
-                {/* Comparison Strip: Current + On-Pace vs Last Month vs 6-Month Average */}
+                {/* Comparison Strip: Current + Historical Forecast vs Last Month vs 6-Month Average */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
                   <div className="rounded-xl bg-slate-50 border p-3">
                     <p className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                      {overviewCat === 'All' ? 'Current & On-Pace Spend' : `${overviewCat} Current & Pace`}
+                      {overviewCat === 'All' ? 'Current & Forecast Spend' : `${overviewCat} Current & Forecast`}
                     </p>
                     <div className="flex items-baseline justify-between gap-2 mt-0.5 flex-wrap">
                       <div>
@@ -2075,12 +2080,12 @@ export default function App(){
                         <span className="text-sm font-bold text-slate-900">{fmt(overviewCategoryComparison.currentSpend)}</span>
                       </div>
                       <div>
-                        <span className="text-[10px] text-indigo-700 font-medium mr-1">On Pace:</span>
-                        <span className="text-base font-bold text-indigo-700">{fmt(overviewCategoryComparison.onPaceSpend)}</span>
+                        <span className="text-[10px] text-indigo-700 font-medium mr-1">Forecast:</span>
+                        <span className="text-base font-bold text-indigo-700">{fmt(overviewCategoryComparison.forecastSpend)}</span>
                       </div>
                     </div>
                     <p className="text-[10px] text-slate-500 mt-0.5">
-                      {overviewCategoryComparison.paceNote} • {overviewFilteredExpenses.length} expenses
+                      {overviewCategoryComparison.forecastNote} • {overviewFilteredExpenses.length} expenses
                     </p>
                   </div>
 
@@ -2097,7 +2102,7 @@ export default function App(){
                         : 'text-slate-500'
                     }`}>
                       {overviewCategoryComparison.vsLastMonthDiff > 0 ? '▲ +' : overviewCategoryComparison.vsLastMonthDiff < 0 ? '▼ ' : ''}
-                      {fmt(overviewCategoryComparison.vsLastMonthDiff)} pace vs last mo
+                      {fmt(overviewCategoryComparison.vsLastMonthDiff)} forecast vs last mo
                       {overviewCategoryComparison.vsLastMonthPct !== null
                         ? ` (${overviewCategoryComparison.vsLastMonthPct > 0 ? '+' : ''}${overviewCategoryComparison.vsLastMonthPct.toFixed(0)}%)`
                         : ''}
@@ -2117,7 +2122,7 @@ export default function App(){
                         : 'text-slate-500'
                     }`}>
                       {overviewCategoryComparison.vsSixMonthDiff > 0 ? '▲ +' : overviewCategoryComparison.vsSixMonthDiff < 0 ? '▼ ' : ''}
-                      {fmt(overviewCategoryComparison.vsSixMonthDiff)} pace vs 6-mo avg
+                      {fmt(overviewCategoryComparison.vsSixMonthDiff)} forecast vs 6-mo avg
                       {overviewCategoryComparison.vsSixMonthPct !== null
                         ? ` (${overviewCategoryComparison.vsSixMonthPct > 0 ? '+' : ''}${overviewCategoryComparison.vsSixMonthPct.toFixed(0)}%)`
                         : ''}
