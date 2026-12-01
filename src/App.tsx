@@ -60,6 +60,7 @@ type Transaction = {
   source?: string;
   deletedAt?: string | null;
   categorySource?: string;
+  hideDetails?: boolean;
 };
 type TipOverride = { amount: number; status: string; updatedAt: number };
 type CategoryOverride = { category: string; type?: 'income' | 'expense'; updatedAt: number };
@@ -340,6 +341,7 @@ function mapDbTransaction(
     source: row.source || '',
     deletedAt: row.deleted_at || null,
     categorySource: row.category_source || (row.category ? 'database' : clean.fromLearned ? 'rule' : 'automatic'),
+    hideDetails: Boolean(row.hide_details),
   };
 
   return applyOverridesIfAny(tx, tipMap, categoryMap);
@@ -1494,6 +1496,21 @@ export default function App(){
     showNotice('success', `Duplicated "${t.description}" on ${defaultDate}.`);
   };
 
+  const toggleTransactionDetailsVisibility = async (t: Transaction) => {
+    const nextHidden = !t.hideDetails;
+    try {
+      let q = supabase.from(TRANSACTIONS_TABLE).update({ hide_details: nextHidden });
+      if (t.dbId !== undefined && t.dbId !== null) q = q.eq('id', t.dbId);
+      else q = q.eq('external_message_id', t.externalMessageId || t.id);
+      const { error } = await q;
+      if (error) throw error;
+      setTransactions(prev => prev.map(x => x.id === t.id ? { ...x, hideDetails: nextHidden } : x));
+      showNotice('success', nextHidden ? 'Transaction details hidden.' : 'Transaction details are visible again.');
+    } catch (e:any) {
+      showNotice('error', `Could not update transaction privacy: ${e?.message || e}`);
+    }
+  };
+
   const softDeleteTransactionInSupabase = async (t: Transaction): Promise<{ ok: boolean; message?: string }> => {
     if (!authReady) return { ok: false, message: 'Not signed in to Supabase.' };
     try {
@@ -2159,7 +2176,7 @@ export default function App(){
                         <div key={tx.id} className="py-1.5 flex justify-between items-center gap-3">
                           <div className="min-w-0">
                             <span className="text-slate-500 mr-2">{tx.date}</span>
-                            <span className="font-medium text-slate-800 truncate">{tx.description}</span>
+                            <span className="font-medium text-slate-800 truncate">{tx.hideDetails ? 'Hidden Gift' : tx.description}</span>
                           </div>
                           <span className="font-semibold text-red-600 shrink-0">{fmt(tx.amount)}</span>
                         </div>
@@ -2397,13 +2414,13 @@ export default function App(){
                   <thead className="bg-slate-50"><tr><th className="text-left px-4 py-2.5">Date</th><th className="text-left px-3 py-2.5">Description</th><th className="text-right px-3 py-2.5">Amount</th><th className="text-left px-3 py-2.5">Category - editable</th><th className="px-4"></th></tr></thead>
                   <tbody>
                     {filteredTransactions.map(t=> {
-                      const isLearnedMatch = !t.manualCategory && !isNonLearnedCategory(t.category) && Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
+                      const isLearnedMatch = !t.hideDetails && !t.manualCategory && !isNonLearnedCategory(t.category) && Boolean(t.learnedRule || matchLearnedCategory(t.description, learned) === t.category);
                       return (
                         <tr key={t.id} className={`border-t transition-colors ${highlightedTxId === t.id ? 'bg-emerald-50/90' : ''}`}>
                           <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">{t.date}</td>
                           <td className="px-3 py-2.5 font-medium max-w-[280px]">
                             <div className="flex items-center gap-1.5">
-                              <span className="truncate" title={t.description}>{t.description}</span>
+                              <span className="truncate" title={t.hideDetails ? 'Hidden transaction details' : t.description}>{t.hideDetails ? 'Hidden Gift' : t.description}</span>
                               {t.status === 'pending_tip' && (
                                 <button
                                   type="button"
@@ -2482,6 +2499,7 @@ export default function App(){
                           </td>
                           <td className="px-4 py-2.5 text-right">
                             <div className="flex gap-2 justify-end">
+                              <button onClick={()=> toggleTransactionDetailsVisibility(t)} className="text-[11px] px-2 py-1 rounded bg-white border hover:bg-slate-50">{t.hideDetails ? 'Show Details' : 'Hide Details'}</button>
                               <button onClick={()=> duplicateTransaction(t)} className="text-[11px] px-2 py-1 rounded bg-white border hover:bg-slate-50">Duplicate</button>
                               <button onClick={()=> requestDeleteTransaction(t)} className="text-[11px] px-2 py-1 rounded text-red-600 hover:bg-red-50">Delete</button>
                             </div>
@@ -2545,5 +2563,8 @@ export default function App(){
     </PasswordGate>
   );
 }
+
+
+
 
 
