@@ -795,6 +795,72 @@ export default function App(){
     };
   }, []);
 
+  const refreshTransactionsFromSupabase = React.useCallback(async () => {
+    if (!authReady) return;
+    try {
+      setCloudStatus('syncing');
+      const [txRes, rulesRes] = await Promise.all([
+        loadAllActiveTransactions(),
+        supabase.from(MERCHANT_RULES_TABLE).select('merchant_pattern, category').order('merchant_pattern'),
+      ]);
+      if (txRes.error) throw txRes.error;
+
+      let nextLearned = learnedRef.current;
+      if (!rulesRes.error && Array.isArray(rulesRes.data)) {
+        const dbRules: Record<string,string> = {};
+        rulesRes.data.forEach((r:any) => {
+          if (r.merchant_pattern && r.category && !isNonLearnedCategory(r.category)) {
+            dbRules[String(r.merchant_pattern)] = String(r.category);
+          }
+        });
+        nextLearned = dbRules;
+        learnedRef.current = dbRules;
+        setLearned(dbRules);
+      }
+
+      const dbMapped = Array.isArray(txRes.data)
+        ? txRes.data.map((row:any) => mapDbTransaction(row, nextLearned, {}, {})).filter((t:Transaction) => !t.deletedAt)
+        : [];
+      setTransactions(dbMapped);
+      setCloudStatus('synced');
+      setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+    } catch (e:any) {
+      console.error('Foreground transaction refresh failed:', e);
+      setCloudStatus('error');
+    }
+  }, [authReady]);
+
+  // iOS/Safari can suspend JavaScript and the Realtime socket while the app is
+  // backgrounded. Re-fetch the authoritative ledger whenever the page becomes
+  // visible again so transactions received during suspension appear without a
+  // force-close/relaunch. pageshow also covers Safari restoring a frozen page.
+  React.useEffect(() => {
+    if (!authReady) return;
+    let refreshInFlight = false;
+
+    const refreshOnResume = async () => {
+      if (document.visibilityState !== 'visible' || refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        await refreshTransactionsFromSupabase();
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refreshOnResume();
+    };
+    const handlePageShow = () => { void refreshOnResume(); };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [authReady, refreshTransactionsFromSupabase]);
+
   React.useEffect(()=> { 
     if (!authReady) {
       setCloudStatus('offline');
