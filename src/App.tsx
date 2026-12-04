@@ -82,6 +82,7 @@ const INITIAL_LIQUID: Account[] = [
   { id: 'liq-3', name: 'Capital One Savor Card', amount: 0, asOf: 'Not set', history: [], type: 'credit', isDebt: true },
   { id: 'liq-4', name: 'Chase Amazon Card', amount: 0, asOf: 'Not set', history: [], type: 'credit', isDebt: true },
   { id: 'liq-5', name: 'Delta Blue Amex Card', amount: 0, asOf: 'Not set', history: [], type: 'credit', isDebt: true },
+  { id: 'liq-6', name: 'Chase Southwest Card', amount: 0, asOf: 'Not set', history: [], type: 'credit', isDebt: true },
 ];
 const INITIAL_ILLIQUID: Account[] = [
   { id: 'ill-1', name: 'Leesa Empower Retirement', amount: 0, asOf: 'Not set', history: [], type: 'asset' },
@@ -93,6 +94,13 @@ const INITIAL_ILLIQUID: Account[] = [
   { id: 'ill-7', name: '2025 Honda Pilot Loan', amount: 0, asOf: 'Not set', history: [], type: 'loan', isDebt: true },
   { id: 'ill-8', name: '2016 Hyundai Sonata Loan', amount: 0, asOf: 'Not set', history: [], type: 'loan', isDebt: true },
 ];
+
+function normalizeLiquidAccounts(list: Account[]): Account[] {
+  const base = Array.isArray(list) ? list : INITIAL_LIQUID;
+  if (base.some(acc => acc.id === 'liq-6' || acc.name === 'Chase Southwest Card')) return base;
+  const southwest = INITIAL_LIQUID.find(acc => acc.id === 'liq-6');
+  return southwest ? [...base, southwest] : base;
+}
 
 function normalizeIlliquidAccounts(list: Account[]): Account[] {
   if (!Array.isArray(list)) return INITIAL_ILLIQUID;
@@ -555,7 +563,7 @@ function EditableAmount({ value, onSave, isDebt }: { value: number; onSave: (v:n
 }
 
 export default function App(){
-  const [liquid, setLiquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-liquid'); return s?JSON.parse(s):INITIAL_LIQUID; } catch{ return INITIAL_LIQUID; } });
+  const [liquid, setLiquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-liquid'); return normalizeLiquidAccounts(s?JSON.parse(s):INITIAL_LIQUID); } catch{ return INITIAL_LIQUID; } });
   const [illiquid, setIlliquid] = React.useState<Account[]>(()=> { try{ const s=localStorage.getItem('fam-illiquid'); return s?normalizeIlliquidAccounts(JSON.parse(s)):INITIAL_ILLIQUID; } catch{ return INITIAL_ILLIQUID; } });
   const [bills, setBills] = React.useState<Bill[]>(()=> { try{ const s=localStorage.getItem('fam-bills'); return s?JSON.parse(s):INITIAL_BILLS; } catch{ return INITIAL_BILLS; } });
   const [monthly, setMonthly] = React.useState<MonthlyRecord[]>(()=> { try{ const s=localStorage.getItem('fam-monthly'); return s?JSON.parse(s):INITIAL_MONTHLY; } catch{ return INITIAL_MONTHLY; } });
@@ -683,7 +691,7 @@ export default function App(){
   const applyPendingRestore = async () => {
     if (!pendingRestore) return;
     const data = pendingRestore;
-    if (data.liquid) setLiquid(data.liquid);
+    if (data.liquid) setLiquid(normalizeLiquidAccounts(data.liquid));
     if (data.illiquid) setIlliquid(normalizeIlliquidAccounts(data.illiquid));
     if (data.bills) setBills(data.bills);
     if (data.tipOverrides) {
@@ -903,7 +911,7 @@ export default function App(){
           // Learned merchant rules now come from public.merchant_rules, not the legacy state blob.
           // Legacy tipOverrides are ignored; transaction row amounts/status are authoritative.
           // Legacy categoryOverrides are ignored; transaction row category is authoritative.
-          if (d.liquid) setLiquid(d.liquid); 
+          if (d.liquid) setLiquid(normalizeLiquidAccounts(d.liquid)); 
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
           // Transactions are authoritative in public.transactions; legacy blob transactions are ignored.
@@ -942,7 +950,7 @@ export default function App(){
           // Legacy deletedTxKeys are ignored; deleted_at is authoritative.
           // Legacy tipOverrides are ignored; transaction row amounts/status are authoritative.
           // Legacy categoryOverrides are ignored; transaction row category is authoritative.
-          if (d.liquid) setLiquid(d.liquid); 
+          if (d.liquid) setLiquid(normalizeLiquidAccounts(d.liquid)); 
           if (d.illiquid) setIlliquid(normalizeIlliquidAccounts(d.illiquid)); 
           if (d.bills) setBills(d.bills); 
           // Ignore legacy blob transactions; public.transactions is authoritative. 
