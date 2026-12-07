@@ -765,6 +765,9 @@ export default function App(){
   const [newTx, setNewTx] = React.useState<{date:string, description:string, amount:string, category:string, type:'income'|'expense'}>({date: new Date().toISOString().slice(0,10), description:'', amount:'', category:'Other', type:'expense'});
   const [addTxError, setAddTxError] = React.useState('');
   const [highlightedTxId, setHighlightedTxId] = React.useState<string | null>(null);
+  const [editingAmountTxId, setEditingAmountTxId] = React.useState<string | null>(null);
+  const [editingAmountValue, setEditingAmountValue] = React.useState<string>('');
+  const [savingAmountTxId, setSavingAmountTxId] = React.useState<string | null>(null);
   const filterMonth = filterYear === 'All' ? '' : filterMonthOnly === 'All' ? filterYear : `${filterYear}-${filterMonthOnly}`;
   const [csvPreview, setCsvPreview] = React.useState<Transaction[]|null>(null);
   const [newCatName, setNewCatName] = React.useState('');
@@ -1507,6 +1510,50 @@ export default function App(){
     setHighlightedTxId(dup.id);
     setTimeout(() => setHighlightedTxId(null), 2500);
     showNotice('success', `Duplicated "${t.description}" on ${defaultDate}.`);
+  };
+
+  const beginTransactionAmountEdit = (t: Transaction) => {
+    setEditingAmountTxId(t.id);
+    setEditingAmountValue(Math.abs(Number(t.amount) || 0).toFixed(2));
+  };
+
+  const cancelTransactionAmountEdit = () => {
+    setEditingAmountTxId(null);
+    setEditingAmountValue('');
+  };
+
+  const saveTransactionAmount = async (t: Transaction) => {
+    const parsed = Number(String(editingAmountValue).replace(/[$,]/g, '').trim());
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      showNotice('error', 'Enter a valid transaction amount of $0.00 or greater.');
+      return;
+    }
+    const absAmount = Math.round(Math.abs(parsed) * 100) / 100;
+    const signedAmount = t.type === 'income' ? absAmount : -absAmount;
+    setSavingAmountTxId(t.id);
+    try {
+      let q = supabase.from(TRANSACTIONS_TABLE).update({
+        amount: absAmount,
+        signed_amount: signedAmount,
+        updated_at: new Date().toISOString(),
+      });
+      if (t.dbId !== undefined && t.dbId !== null) q = q.eq('id', t.dbId);
+      else q = q.eq('external_message_id', t.externalMessageId || t.id);
+      const { data, error } = await q.select('id');
+      if (error) throw error;
+      if (!data?.length) throw new Error('No matching Supabase transaction row was found.');
+      setTransactions(prev => prev.map(x => x.id === t.id ? { ...x, amount: signedAmount } : x));
+      setHighlightedTxId(t.id);
+      setTimeout(() => setHighlightedTxId(null), 2000);
+      setEditingAmountTxId(null);
+      setEditingAmountValue('');
+      setLastSync(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+      showNotice('success', `Updated "${t.hideDetails ? 'Hidden Gift' : t.description}" to ${fmt(signedAmount)}.`);
+    } catch (e:any) {
+      showNotice('error', `Amount update failed in Supabase: ${e?.message || e}`);
+    } finally {
+      setSavingAmountTxId(null);
+    }
   };
 
   const toggleTransactionDetailsVisibility = async (t: Transaction) => {
@@ -2454,7 +2501,29 @@ export default function App(){
                               )}
                             </div>
                           </td>
-                          <td className={`px-3 py-2.5 text-right font-semibold whitespace-nowrap ${t.amount<0?'text-red-600':'text-emerald-700'}`}>{fmt(t.amount)}</td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            {editingAmountTxId === t.id ? (
+                              <div className="flex items-center justify-end gap-1">
+                                <span className="text-[11px] text-slate-400">$</span>
+                                <input autoFocus type="number" min="0" step="0.01" value={editingAmountValue}
+                                  disabled={savingAmountTxId === t.id}
+                                  onChange={e => setEditingAmountValue(e.target.value)}
+                                  onKeyDown={e => { if (e.key === 'Enter') void saveTransactionAmount(t); if (e.key === 'Escape') cancelTransactionAmountEdit(); }}
+                                  className="w-[90px] px-2 py-1 rounded-lg border border-slate-900 text-right text-[12px] font-semibold bg-white disabled:opacity-60" />
+                                <button type="button" disabled={savingAmountTxId === t.id} onClick={() => void saveTransactionAmount(t)}
+                                  className="px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-semibold disabled:opacity-60">
+                                  {savingAmountTxId === t.id ? 'Saving' : 'Save'}
+                                </button>
+                                <button type="button" disabled={savingAmountTxId === t.id} onClick={cancelTransactionAmountEdit}
+                                  className="px-1.5 py-1 rounded-lg border text-[10px] text-slate-500 hover:bg-slate-50 disabled:opacity-60">Cancel</button>
+                              </div>
+                            ) : (
+                              <button type="button" onClick={() => beginTransactionAmountEdit(t)} title="Click to edit transaction amount"
+                                className={`font-semibold px-2 py-1 rounded-lg border border-transparent hover:border-slate-200 hover:bg-slate-50 ${t.amount<0?'text-red-600':'text-emerald-700'}`}>
+                                {fmt(t.amount)}
+                              </button>
+                            )}
+                          </td>
                           <td className="px-3 py-2.5 min-w-[160px]">
                             <select
                               value={t.category}
@@ -2576,6 +2645,12 @@ export default function App(){
     </PasswordGate>
   );
 }
+
+
+
+
+
+
 
 
 
